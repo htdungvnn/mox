@@ -194,7 +194,13 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn push_dir(&mut self, path: PathBuf, category: Category, note: String, confidence: Confidence) {
+    fn push_dir(
+        &mut self,
+        path: PathBuf,
+        category: Category,
+        note: String,
+        confidence: Confidence,
+    ) {
         let size = dir_size(&path);
         if let Some(p) = &self.progress {
             p.add_file(size);
@@ -219,9 +225,7 @@ fn read_entries(collector: &mut Collector, dir: &Path) -> Vec<std::fs::DirEntry>
     match std::fs::read_dir(dir) {
         Ok(read) => read.flatten().collect(),
         Err(err) => {
-            collector
-                .errors
-                .push(format!("{}: {err}", dir.display()));
+            collector.errors.push(format!("{}: {err}", dir.display()));
             Vec::new()
         }
     }
@@ -335,7 +339,11 @@ fn scan_logs(collector: &mut Collector) {
             let mut files = Vec::new();
             let mut all_old = true;
             let mut total = 0u64;
-            for file in walkdir::WalkDir::new(&path).follow_links(false).into_iter().flatten() {
+            for file in walkdir::WalkDir::new(&path)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
                 if collector.cancelled() {
                     return;
                 }
@@ -416,7 +424,9 @@ fn scan_temp_files(collector: &mut Collector) {
 }
 
 /// Generic names that must never be treated as app leftovers.
-const GENERIC_NAMES: &[&str] = &["tmp", "temp", "cache", "caches", "logs", "data", "local", "saved"];
+const GENERIC_NAMES: &[&str] = &[
+    "tmp", "temp", "cache", "caches", "logs", "data", "local", "saved",
+];
 
 fn scan_leftovers(collector: &mut Collector, installed: &InstalledIndex) {
     let roots = collector.roots;
@@ -449,7 +459,8 @@ fn scan_leftovers(collector: &mut Collector, installed: &InstalledIndex) {
                 .trim_end_matches(".plist")
                 .trim_end_matches(".savedState")
                 .to_string();
-            if token.is_empty() || GENERIC_NAMES.contains(&super::normalize_identifier(&token).as_str())
+            if token.is_empty()
+                || GENERIC_NAMES.contains(&super::normalize_identifier(&token).as_str())
             {
                 continue;
             }
@@ -475,7 +486,9 @@ fn scan_leftovers(collector: &mut Collector, installed: &InstalledIndex) {
             if !(meta.is_dir() || meta.is_file()) {
                 continue;
             }
-            let size = if meta.is_dir() { dir_size(&path) } else {
+            let size = if meta.is_dir() {
+                dir_size(&path)
+            } else {
                 entry.metadata().map(|m| m.len()).unwrap_or(0)
             };
             if size == 0 {
@@ -518,7 +531,11 @@ pub fn scan(
     scan_leftovers(&mut collector, installed);
 
     // Trash usage + explicit empty action.
-    let trash_size = if roots.trash.is_dir() { dir_size(&roots.trash) } else { 0 };
+    let trash_size = if roots.trash.is_dir() {
+        dir_size(&roots.trash)
+    } else {
+        0
+    };
     collector.push(CleanupItem {
         path: roots.trash.clone(),
         category: Category::Trash,
@@ -554,8 +571,7 @@ pub fn execute(items: &[CleanupItem], roots: &CleanupRoots) -> Result<CleanupRep
     let mut report = CleanupReport::default();
     for item in items {
         let result: Result<(usize, u64)> = if item.path == roots.trash {
-            safety::clear_directory(&roots.trash)
-                .map(|(removed, bytes, _)| (removed, bytes))
+            safety::clear_directory(&roots.trash).map(|(removed, bytes, _)| (removed, bytes))
         } else {
             safety::validate_cleanup_target(&item.path, &approved)
                 .and_then(|_| safety::move_to_trash(&item.path, &roots.trash))
@@ -568,11 +584,11 @@ pub fn execute(items: &[CleanupItem], roots: &CleanupRoots) -> Result<CleanupRep
             }
             Err(err) => {
                 report.failed += 1;
-                report.failures.push(format!("{}: {err}", item.path.display()));
+                report
+                    .failures
+                    .push(format!("{}: {err}", item.path.display()));
             }
         }
     }
     Ok(report)
 }
-
-

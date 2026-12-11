@@ -17,8 +17,22 @@ use super::{MoxError, Result};
 /// macOS, reached via `/private/var`) is governed by the approved-roots
 /// allowlist instead, so it is deliberately absent here.
 const PROTECTED_PREFIXES: &[&str] = &[
-    "/System", "/Library", "/usr", "/bin", "/sbin", "/etc", "/private/etc", "/private/var/db",
-    "/dev", "/Volumes", "/cores", "/opt", "/home", "/net", "/srv", "/boot",
+    "/System",
+    "/Library",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/etc",
+    "/private/etc",
+    "/private/var/db",
+    "/dev",
+    "/Volumes",
+    "/cores",
+    "/opt",
+    "/home",
+    "/net",
+    "/srv",
+    "/boot",
 ];
 
 /// True when `path` resolves into (or is) a protected system location.
@@ -178,7 +192,11 @@ pub fn move_to_trash(path: &Path, trash_root: &Path) -> Result<u64> {
             path.display()
         )));
     }
-    let size = if meta.is_dir() { dir_size(path) } else { meta.len() };
+    let size = if meta.is_dir() {
+        dir_size(path)
+    } else {
+        meta.len()
+    };
     std::fs::create_dir_all(trash_root)?;
     let name = path
         .file_name()
@@ -212,7 +230,9 @@ pub fn clear_directory(dir: &Path) -> Result<(usize, u64, Vec<String>)> {
         if path == dir {
             continue;
         }
-        let size = if path.is_dir() { dir_size(&path) } else {
+        let size = if path.is_dir() {
+            dir_size(&path)
+        } else {
             entry.metadata().map(|m| m.len()).unwrap_or(0)
         };
         let meta = match entry.file_type() {

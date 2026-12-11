@@ -78,7 +78,10 @@ impl Monitor {
     pub fn new() -> Self {
         let mut networks = sysinfo::Networks::new_with_refreshed_list();
         let _ = networks.refresh(true);
-        Self { sys: System::new(), networks }
+        Self {
+            sys: System::new(),
+            networks,
+        }
     }
 
     /// Take a fresh sample. `top` bounds the process lists.
@@ -119,7 +122,9 @@ impl Monitor {
             .collect();
 
         procs.sort_by(|a, b| {
-            b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal)
+            b.cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
         let top_by_cpu = procs.iter().take(top).cloned().collect();
         procs.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes));

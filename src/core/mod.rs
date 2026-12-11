@@ -96,9 +96,7 @@ pub fn is_bundle_id_like(s: &str) -> bool {
     s.len() >= 3
         && s.contains('.')
         && s.split('.').all(|part| !part.is_empty())
-        && s.chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
 }
 
 /// Cooperative cancellation flag shared with background workers.
