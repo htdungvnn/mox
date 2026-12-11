@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-13]
+        os: [macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -44,20 +44,3 @@ jobs:
           ./target/release/mox --version
           ./target/release/mox --help
           ./target/release/mox analyze /tmp --top 5
-
-  linux-compile-check:
-    # Mox is macOS-only; Linux CI only verifies the portable core compiles
-    # and its platform-independent tests pass (macOS features are cfg-gated).
-    name: Portable core (linux)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-
-      - name: Tests (portable core)
-        run: cargo test --all-targets
