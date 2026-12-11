@@ -98,7 +98,10 @@ impl Shared {
         }
     }
 
-    fn count_file(&self, path: &Path, size: u64, meta: &std::fs::Metadata) {
+    /// Register a regular file. Returns `false` for a duplicate hard link
+    /// (each physical file is counted once); the caller then skips the size
+    /// but still counts the directory entry.
+    fn count_file(&self, path: &Path, size: u64, meta: &std::fs::Metadata) -> bool {
         // Hard links: count each physical file once (only consult the shared
         // set when nlink > 1, which is rare, keeping memory bounded).
         #[cfg(unix)]
@@ -106,10 +109,13 @@ impl Shared {
             use std::os::unix::fs::MetadataExt;
             if meta.nlink() > 1 {
                 let key = (meta.dev(), meta.ino());
-                if let Ok(mut set) = self.hardlinks.lock() {
-                    if !set.insert(key) {
-                        return;
-                    }
+                let duplicate = self
+                    .hardlinks
+                    .lock()
+                    .map(|mut set| !set.insert(key))
+                    .unwrap_or(false);
+                if duplicate {
+                    return false;
                 }
             }
         }
@@ -132,6 +138,7 @@ impl Shared {
                 }
             }
         }
+        true
     }
 }
 
@@ -165,19 +172,19 @@ fn scan_dir(dir: &Path, shared: &Shared, out: &mut DirStats) -> Result<()> {
         if file_type.is_dir() {
             subdirs.push(path);
         } else if file_type.is_file() {
-            let size = match entry.metadata() {
+            match entry.metadata() {
                 Ok(meta) => {
                     let size = meta.len();
-                    shared.count_file(&path, size, &meta);
-                    size
+                    if shared.count_file(&path, size, &meta) {
+                        out.size += size;
+                    }
+                    out.files += 1;
                 }
                 Err(e) => {
                     shared.record_error(&path, &e);
-                    0
+                    out.files += 1;
                 }
-            };
-            out.size += size;
-            out.files += 1;
+            }
         }
     }
     // Bounded parallel recursion: rayon's pool limits actual concurrency; the
@@ -263,7 +270,9 @@ pub fn scan(
             let size = match entry.metadata() {
                 Ok(m) => {
                     let size = m.len();
-                    shared.count_file(&path, size, &m);
+                    if !shared.count_file(&path, size, &m) {
+                        continue; // duplicate hard link: entry listed, size skipped
+                    }
                     size
                 }
                 Err(e) => {

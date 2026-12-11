@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use super::analyzer::Progress;
 use super::safety::{self, dir_size};
 use super::uninstaller::InstalledIndex;
-use super::{Cancel, Result};
+use super::{Cancel, MoxError, Progress, Result};
 
 /// Logs older than this are eligible for cleanup.
 pub const LOG_MIN_AGE: Duration = Duration::from_secs(7 * 86_400);
@@ -73,6 +72,7 @@ pub struct CleanupItem {
 /// can inject fixture trees.
 #[derive(Debug, Clone)]
 pub struct CleanupRoots {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub home: PathBuf,
     pub caches: PathBuf,
     pub logs: PathBuf,
@@ -159,7 +159,7 @@ impl ScanOutcome {
                     self.items
                         .iter()
                         .filter(|item| item.category == *cat)
-                        .collect(),
+                        .collect::<Vec<&CleanupItem>>(),
                 )
             })
             .filter(|(_, items)| !items.is_empty())
@@ -224,6 +224,11 @@ impl<'a> Collector<'a> {
 fn read_entries(collector: &mut Collector, dir: &Path) -> Vec<std::fs::DirEntry> {
     match std::fs::read_dir(dir) {
         Ok(read) => read.flatten().collect(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Roots that do not exist on this machine (e.g. Xcode dirs) are
+            // simply empty, not an error.
+            Vec::new()
+        }
         Err(err) => {
             collector.errors.push(format!("{}: {err}", dir.display()));
             Vec::new()
@@ -299,27 +304,43 @@ fn scan_caches(collector: &mut Collector) {
             );
             continue;
         }
-        // Reviewed subdirectories of third-party app caches.
-        for sub in read_entries(collector, &path) {
-            let sub_name = entry_name(&sub);
-            let sub_meta = match sub.file_type() {
-                Ok(ft) => ft,
-                Err(_) => continue,
-            };
-            if !sub_meta.is_dir() {
-                continue;
-            }
-            if SAFE_CACHE_SUBDIRS
-                .iter()
-                .any(|safe| safe.eq_ignore_ascii_case(&sub_name))
-            {
-                collector.push_dir(
-                    sub.path(),
-                    Category::AppCache,
-                    format!("{name} cache data"),
-                    Confidence::High,
-                );
-            }
+        // Reviewed subdirectories of third-party app caches (e.g.
+        // Google/Chrome/Default/Cache). Bounded-depth search by directory
+        // name so nested app bundles are covered too.
+        scan_cache_subdirs(collector, &path, &name, 0);
+    }
+}
+
+/// Maximum depth below an app cache directory to look for reviewed
+/// disposable-cache directory names.
+const CACHE_SUBDIR_MAX_DEPTH: usize = 4;
+
+fn scan_cache_subdirs(collector: &mut Collector, dir: &Path, app_name: &str, depth: usize) {
+    if depth > CACHE_SUBDIR_MAX_DEPTH || collector.cancelled() {
+        return;
+    }
+    for sub in read_entries(collector, dir) {
+        let sub_name = entry_name(&sub);
+        let sub_path = sub.path();
+        let sub_meta = match sub.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if !sub_meta.is_dir() {
+            continue;
+        }
+        if SAFE_CACHE_SUBDIRS
+            .iter()
+            .any(|safe| safe.eq_ignore_ascii_case(&sub_name))
+        {
+            collector.push_dir(
+                sub_path,
+                Category::AppCache,
+                format!("{app_name} cache data"),
+                Confidence::High,
+            );
+        } else {
+            scan_cache_subdirs(collector, &sub_path, app_name, depth + 1);
         }
     }
 }
@@ -338,7 +359,6 @@ fn scan_logs(collector: &mut Collector) {
         if meta.is_dir() {
             let mut files = Vec::new();
             let mut all_old = true;
-            let mut total = 0u64;
             for file in walkdir::WalkDir::new(&path)
                 .follow_links(false)
                 .into_iter()
@@ -358,7 +378,6 @@ fn scan_logs(collector: &mut Collector) {
                 if age_ok {
                     files.push((file.path().to_path_buf(), size));
                 }
-                total += size;
             }
             if all_old && !files.is_empty() {
                 collector.push_dir(
@@ -379,18 +398,16 @@ fn scan_logs(collector: &mut Collector) {
                     });
                 }
             }
-        } else if meta.is_file() {
-            if collector.age(&path).is_some_and(|age| age >= LOG_MIN_AGE) {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                collector.push(CleanupItem {
-                    path,
-                    category: Category::UserLogs,
-                    size,
-                    note: "old log file".into(),
-                    confidence: Confidence::High,
-                    selected: true,
-                });
-            }
+        } else if meta.is_file() && collector.age(&path).is_some_and(|age| age >= LOG_MIN_AGE) {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            collector.push(CleanupItem {
+                path,
+                category: Category::UserLogs,
+                size,
+                note: "old log file".into(),
+                confidence: Confidence::High,
+                selected: true,
+            });
         }
     }
 }
@@ -517,6 +534,11 @@ pub fn scan(
     progress: Option<Arc<Progress>>,
 ) -> Result<ScanOutcome> {
     let started = std::time::Instant::now();
+    let cancelled =
+        |cancel: &Option<Arc<Cancel>>| cancel.as_ref().is_some_and(|c| c.is_cancelled());
+    if cancelled(&cancel) {
+        return Err(MoxError::Cancelled);
+    }
     let mut collector = Collector {
         roots,
         cancel,
@@ -526,9 +548,21 @@ pub fn scan(
     };
 
     scan_caches(&mut collector);
+    if collector.cancelled() {
+        return Err(MoxError::Cancelled);
+    }
     scan_logs(&mut collector);
+    if collector.cancelled() {
+        return Err(MoxError::Cancelled);
+    }
     scan_temp_files(&mut collector);
+    if collector.cancelled() {
+        return Err(MoxError::Cancelled);
+    }
     scan_leftovers(&mut collector, installed);
+    if collector.cancelled() {
+        return Err(MoxError::Cancelled);
+    }
 
     // Trash usage + explicit empty action.
     let trash_size = if roots.trash.is_dir() {

@@ -12,7 +12,7 @@ use ratatui::Frame;
 
 use super::components;
 use super::navigation;
-use super::theme::{spinner, Theme};
+use super::theme::{glyph, spinner, Theme};
 use crate::app::{BgEvent, Ctx};
 use crate::core::analyzer::{self, ScanOptions, ScanResult};
 use crate::core::{home_dir, human_size, Cancel, MoxError, Progress, Result};
@@ -254,6 +254,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &AnalyzerState, tick: usize) {
     .split(area);
 
     // Breadcrumb title.
+    let _ = glyph;
     let depth = state.path_stack.len();
     let crumb: Vec<String> = state
         .path_stack

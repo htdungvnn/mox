@@ -20,8 +20,6 @@ pub enum MoxError {
     PermissionDenied(String),
     #[error("refused unsafe operation: {0}")]
     UnsafeOperation(String),
-    #[error("operation declined")]
-    Declined,
     #[error("operation cancelled")]
     Cancelled,
     #[error("not found: {0}")]
@@ -38,7 +36,7 @@ pub type Result<T> = std::result::Result<T, MoxError>;
 pub fn exit_code(err: &MoxError) -> i32 {
     match err {
         MoxError::Cancelled => 130,
-        MoxError::UnsafeOperation(_) | MoxError::Declined | MoxError::UnsupportedPlatform(_) => 2,
+        MoxError::UnsafeOperation(_) | MoxError::UnsupportedPlatform(_) => 2,
         _ => 1,
     }
 }

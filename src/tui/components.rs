@@ -1,12 +1,12 @@
-//! Shared reusable TUI components: layout helpers, modals, status hints.
+//! Shared reusable TUI components: flat Mole-style layout, modals, hints.
 
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
-use super::theme::Theme;
+use super::theme::{glyph, Theme};
 
 /// Centered sub-rectangle of `area`.
 pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -24,13 +24,38 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     .split(vertical[1])[1]
 }
 
-pub fn block_title(title: &str) -> Block<'_> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Theme::MUTED))
-        .title_style(Theme::title())
-        .title(format!(" {title} "))
+/// Convert a borrowed line into an owned `'static` line, keeping styles.
+fn to_static(line: Line<'_>) -> Line<'static> {
+    Line::from(
+        line.spans
+            .into_iter()
+            .map(|span| Span::styled(span.content.into_owned(), span.style))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Flat section header: `➤ Title  ·  context` (no borders, Mole-style).
+pub fn section_header(title: &str, context: Option<String>) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled(
+            format!("{glyph} ", glyph = glyph::POINTER),
+            Theme::selected(),
+        ),
+        Span::styled(title.to_string(), Theme::title()),
+    ];
+    if let Some(ctx) = context {
+        spans.push(Span::styled(format!("  ·  {ctx}"), Theme::muted()));
+    }
+    to_static(Line::from(spans))
+}
+
+/// Full-width `====` completion banner, Mole-style.
+pub fn banner_lines(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    let rule = "=".repeat(width.saturating_sub(2).max(10) as usize);
+    let mut out = vec![Line::from(Span::styled(rule.clone(), Theme::muted()))];
+    out.extend(lines);
+    out.push(Line::from(Span::styled(rule, Theme::muted())));
+    out
 }
 
 /// Bottom hint bar: `("key", "action")` pairs rendered as ` ↑↓ Navigate  Enter Select`.
@@ -45,7 +70,7 @@ pub fn draw_hints(frame: &mut Frame, area: Rect, hints: &[(&str, &str)]) {
     frame.render_widget(paragraph, area);
 }
 
-/// Modal dialog with title and lines. Caller decides colors per line.
+/// Borderless centered dialog: accent title, body lines, no box (Mole-style).
 pub fn draw_modal(
     frame: &mut Frame,
     area: Rect,
@@ -55,14 +80,15 @@ pub fn draw_modal(
 ) {
     let popup = centered_rect(64, 44, area);
     frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(accent))
-        .title_style(Style::default().fg(accent).add_modifier(Modifier::BOLD))
-        .title(format!(" {title} "));
-    let paragraph = Paragraph::new(lines).block(block);
-    frame.render_widget(paragraph, popup);
+    let mut out = vec![
+        Line::from(Span::styled(
+            title.to_string(),
+            Style::default().fg(accent).bold(),
+        )),
+        Line::from(""),
+    ];
+    out.extend(lines.into_iter().map(to_static));
+    frame.render_widget(Paragraph::new(out), popup);
 }
 
 /// The `?` shortcuts overlay shared by every screen.

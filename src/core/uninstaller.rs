@@ -266,7 +266,7 @@ pub fn discover_apps_ex(dirs: &[PathBuf], running: &RunningApps, with_sizes: boo
             });
         }
     }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|app| app.name.to_lowercase());
     apps
 }
 

@@ -2,7 +2,6 @@
 //! processes. The caller controls refresh frequency; nothing polls while no
 //! monitor screen is active.
 
-use std::path::PathBuf;
 use std::time::Instant;
 
 use sysinfo::{ProcessesToUpdate, System};
@@ -77,7 +76,7 @@ impl Default for Monitor {
 impl Monitor {
     pub fn new() -> Self {
         let mut networks = sysinfo::Networks::new_with_refreshed_list();
-        let _ = networks.refresh(true);
+        networks.refresh();
         Self {
             sys: System::new(),
             networks,
@@ -89,11 +88,11 @@ impl Monitor {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         self.sys.refresh_processes(ProcessesToUpdate::All, true);
-        self.networks.refresh(true);
+        self.networks.refresh();
 
         let mut total_rx = 0u64;
         let mut total_tx = 0u64;
-        for (_name, data) in self.networks.iter() {
+        for data in self.networks.values() {
             total_rx += data.total_received();
             total_tx += data.total_transmitted();
         }
@@ -127,7 +126,7 @@ impl Monitor {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let top_by_cpu = procs.iter().take(top).cloned().collect();
-        procs.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes));
+        procs.sort_by_key(|p| std::cmp::Reverse(p.mem_bytes));
         let top_by_mem = procs.into_iter().take(top).collect();
 
         let mem_total = self.sys.total_memory();

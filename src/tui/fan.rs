@@ -104,7 +104,13 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &FanState, tick: usize) {
     ])
     .split(area);
 
-    let mut header = vec![Span::styled("Fan Control", Theme::title())];
+    let mut header = vec![
+        Span::styled(
+            format!("{} ", crate::tui::theme::glyph::POINTER),
+            Theme::selected(),
+        ),
+        Span::styled("Fan Control", Theme::title()),
+    ];
     header.push(Span::styled("  ·  read-only", Theme::muted()));
     if let Some(line) = &state.status_line {
         header.push(Span::styled(format!("  ·  {line}"), Theme::warning()));
@@ -147,7 +153,10 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &FanState, tick: usize) {
         }
         if !status.temps.is_empty() {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("  Temperatures", Theme::muted())));
+            lines.push(Line::from(Span::styled(
+                format!("  {} Temperatures", crate::tui::theme::glyph::TEMP),
+                Theme::muted(),
+            )));
             for temp in &status.temps {
                 let color = if temp.celsius >= 80.0 {
                     Theme::ERROR

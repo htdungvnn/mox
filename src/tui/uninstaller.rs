@@ -280,7 +280,13 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &UninstallerState, tick: usize
     ])
     .split(area);
 
-    let mut header = vec![Span::styled("App Uninstaller", Theme::title())];
+    let mut header = vec![
+        Span::styled(
+            format!("{} ", crate::tui::theme::glyph::POINTER),
+            Theme::selected(),
+        ),
+        Span::styled("App Uninstaller", Theme::title()),
+    ];
     if let Some(status) = &state.status {
         header.push(Span::styled(format!("  ·  {status}"), Theme::muted()));
     }
@@ -400,7 +406,16 @@ fn draw_list(frame: &mut Frame, area: Rect, state: &UninstallerState) {
     {
         let app = &state.apps[*app_index];
         let is_selected = row + start == selected;
-        let marker = if is_selected { "› " } else { "  " };
+        let marker = if is_selected {
+            format!("{} ", crate::tui::theme::glyph::CURSOR)
+        } else {
+            "  ".to_string()
+        };
+        let radio = if app.is_running || app.protected {
+            crate::tui::theme::glyph::SKIPPED
+        } else {
+            crate::tui::theme::glyph::SELECTED
+        };
         let size = if app.size > 0 {
             human_size(app.size)
         } else {
@@ -409,8 +424,8 @@ fn draw_list(frame: &mut Frame, area: Rect, state: &UninstallerState) {
         let version = app.version.as_deref().unwrap_or("");
         let mut name_span = Span::styled(
             format!(
-                "  {marker}{}",
-                components::truncate(&app.name, width.saturating_sub(40))
+                "  {marker}{radio} {}",
+                components::truncate(&app.name, width.saturating_sub(42))
             ),
             if app.protected {
                 Theme::muted()
@@ -485,7 +500,11 @@ fn draw_detail(frame: &mut Frame, area: Rect, state: &UninstallerState) {
     )));
     for (index, related) in plan.related.iter().enumerate() {
         let selected = state.detail_sel == index + 1;
-        let checkbox = if related.selected { "[x]" } else { "[ ]" };
+        let checkbox = if related.selected {
+            crate::tui::theme::glyph::DONE
+        } else {
+            crate::tui::theme::glyph::UNSELECTED
+        };
         let tag = match related.confidence {
             Confidence::High => "",
             _ => "  · uncertain",
@@ -550,7 +569,7 @@ fn draw_confirm(frame: &mut Frame, area: Rect, state: &UninstallerState) {
 
 fn draw_done(frame: &mut Frame, area: Rect, state: &UninstallerState) {
     let mut lines = vec![Line::from(Span::styled(
-        "✓  Uninstall complete",
+        format!("{}  Uninstall complete", crate::tui::theme::glyph::DONE),
         Theme::success(),
     ))];
     if let Some(report) = &state.report {
@@ -580,9 +599,10 @@ fn draw_done(frame: &mut Frame, area: Rect, state: &UninstallerState) {
         "Esc — Back to list",
         Theme::selected(),
     )));
+    let banner = components::banner_lines(lines, area.width);
     frame.render_widget(
-        Paragraph::new(lines),
-        components::centered_rect(64, 44, area),
+        Paragraph::new(banner),
+        components::centered_rect(88, 44, area),
     );
 }
 

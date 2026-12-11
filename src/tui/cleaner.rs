@@ -285,7 +285,13 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &CleanerState, tick: usize) {
     ])
     .split(area);
 
-    let mut header = vec![Span::styled("Smart Cleaner", Theme::title())];
+    let mut header = vec![
+        Span::styled(
+            format!("{} ", crate::tui::theme::glyph::POINTER),
+            Theme::selected(),
+        ),
+        Span::styled("Smart Cleaner", Theme::title()),
+    ];
     if let Some(status) = &state.status {
         header.push(Span::styled(format!("  ·  {status}"), Theme::muted()));
     }
@@ -393,22 +399,49 @@ fn draw_results(frame: &mut Frame, area: Rect, state: &CleanerState) {
     )));
     lines.push(Line::from(""));
 
+    // Per-category totals for the ➤ group headers.
+    let mut group_stats: std::collections::HashMap<Category, (usize, u64, u64)> =
+        std::collections::HashMap::new();
+    for item in &outcome.items {
+        let entry = group_stats.entry(item.category).or_insert((0, 0, 0));
+        entry.0 += 1;
+        entry.1 += item.size;
+        if item.selected {
+            entry.2 += item.size;
+        }
+    }
+
     let selected_item = state.sel.selected();
     for row in &rows {
         match row {
-            Row::Header(category) => lines.push(Line::from(Span::styled(
-                format!("  ── {} ──", category.label()),
-                Theme::muted(),
-            ))),
+            Row::Header(category) => {
+                let (count, total, selected) =
+                    group_stats.get(category).copied().unwrap_or((0, 0, 0));
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{} ", crate::tui::theme::glyph::POINTER),
+                        Theme::selected(),
+                    ),
+                    Span::styled(category.label().to_string(), Theme::title()),
+                    Span::styled(
+                        format!(
+                            "  ·  {count} items · {} total · {} selected",
+                            crate::core::human_size(total),
+                            crate::core::human_size(selected),
+                        ),
+                        Theme::muted(),
+                    ),
+                ]));
+            }
             Row::Item(index) => {
                 let item = &outcome.items[*index];
                 let is_selected_row = selected_item == Some(*index);
                 let checkbox = if item.category == Category::Trash {
-                    " › "
+                    crate::tui::theme::glyph::CURSOR
                 } else if item.selected {
-                    "[x]"
+                    crate::tui::theme::glyph::DONE
                 } else {
-                    "[ ]"
+                    crate::tui::theme::glyph::UNSELECTED
                 };
                 let confidence = match item.confidence {
                     cleaner::Confidence::High => "",
@@ -501,7 +534,7 @@ fn draw_confirm(frame: &mut Frame, area: Rect, state: &CleanerState) {
 
 fn draw_done(frame: &mut Frame, area: Rect, state: &CleanerState) {
     let mut lines = vec![Line::from(Span::styled(
-        "✓  Cleanup complete",
+        format!("{}  Cleanup complete", crate::tui::theme::glyph::DONE),
         Theme::success(),
     ))];
     if let Some(report) = &state.report {
@@ -528,9 +561,10 @@ fn draw_done(frame: &mut Frame, area: Rect, state: &CleanerState) {
         "Esc — Back    Q — Menu",
         Theme::selected(),
     )));
+    let banner = components::banner_lines(lines, area.width);
     frame.render_widget(
-        Paragraph::new(lines),
-        components::centered_rect(60, 40, area),
+        Paragraph::new(banner),
+        components::centered_rect(80, 40, area),
     );
 }
 
