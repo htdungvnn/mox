@@ -1,0 +1,35 @@
+[package]
+name = "mox"
+version = "0.1.0"
+edition = "2021"
+description = "Keep your Mac clean, cool, and fast. A fast, lightweight macOS maintenance toolkit."
+license = "MIT"
+readme = "README.md"
+keywords = ["macos", "maintenance", "cleaner", "tui", "cli"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+ratatui = "0.29"
+crossterm = "0.28"
+walkdir = "2"
+rayon = "1.10"
+sysinfo = "0.32"
+thiserror = "2"
+plist = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+filetime = "0.2"
+criterion = "0.5"
+
+[[bench]]
+name = "scan"
+harness = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
