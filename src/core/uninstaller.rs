@@ -143,7 +143,10 @@ impl InstalledIndex {
     /// Also matches identifier prefixes so `com.foo` data is kept while
     /// `com.foo.Bar` is installed.
     pub fn matches_id(&self, candidate: &str) -> bool {
-        let candidate = candidate.trim().strip_prefix("group.").unwrap_or(candidate.trim());
+        let candidate = candidate
+            .trim()
+            .strip_prefix("group.")
+            .unwrap_or(candidate.trim());
         if candidate.is_empty() {
             return false;
         }
@@ -163,7 +166,10 @@ impl InstalledIndex {
 /// discovery but its contents are always protected.
 pub fn default_app_dirs() -> Vec<PathBuf> {
     #[allow(unused_mut)]
-    let mut dirs = vec![PathBuf::from("/Applications"), home_dir().join("Applications")];
+    let mut dirs = vec![
+        PathBuf::from("/Applications"),
+        home_dir().join("Applications"),
+    ];
     #[cfg(target_os = "macos")]
     dirs.push(PathBuf::from("/System/Applications"));
     dirs
@@ -236,7 +242,11 @@ pub fn discover_apps_ex(dirs: &[PathBuf], running: &RunningApps, with_sizes: boo
             let (plist_name, bundle_id, version) =
                 read_info_plist(&path).unwrap_or((None, None, None));
             let display_name = plist_name
-                .or_else(|| Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()))
+                .or_else(|| {
+                    Path::new(&name)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                })
                 .unwrap_or(name);
             let source = classify_source(&path);
             let protected = source == AppSource::System
@@ -291,7 +301,11 @@ fn push_related(
     if meta.file_type().is_symlink() {
         return;
     }
-    let size = if meta.is_dir() { dir_size(&path) } else { meta.len() };
+    let size = if meta.is_dir() {
+        dir_size(&path)
+    } else {
+        meta.len()
+    };
     // Empty matches are kept: removing leftover empty directories of an
     // uninstalled app is part of a clean uninstall.
     out.push(RelatedFile {
@@ -333,22 +347,25 @@ pub fn related_files(app: &AppInfo, roots: &CleanupRoots) -> Vec<RelatedFile> {
     };
 
     // Directory-style locations: Application Support, Caches, Logs.
-    for dir in [
-        &roots.app_support,
-        &roots.caches,
-        &roots.logs,
-    ] {
+    for dir in [&roots.app_support, &roots.caches, &roots.logs] {
         for entry in read_dir_entries(dir) {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') || name.starts_with("com.apple") {
                 continue;
             }
-            let Ok(file_type) = entry.file_type() else { continue };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
             if !file_type.is_dir() {
                 continue;
             }
             if id_matches(&name) {
-                push_related(&mut out, entry.path(), Confidence::High, "bundle identifier");
+                push_related(
+                    &mut out,
+                    entry.path(),
+                    Confidence::High,
+                    "bundle identifier",
+                );
             } else if name_matches(&name) {
                 push_related(&mut out, entry.path(), Confidence::Low, "application name");
             }
@@ -363,7 +380,12 @@ pub fn related_files(app: &AppInfo, roots: &CleanupRoots) -> Vec<RelatedFile> {
         }
         let stem = name.trim_end_matches(".plist");
         if id_matches(stem) {
-            push_related(&mut out, entry.path(), Confidence::High, "bundle identifier");
+            push_related(
+                &mut out,
+                entry.path(),
+                Confidence::High,
+                "bundle identifier",
+            );
         } else if name_matches(stem) {
             push_related(&mut out, entry.path(), Confidence::Low, "application name");
         }
@@ -375,12 +397,19 @@ pub fn related_files(app: &AppInfo, roots: &CleanupRoots) -> Vec<RelatedFile> {
         if name.starts_with('.') || name.starts_with("com.apple") {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else { continue };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         if !file_type.is_dir() {
             continue;
         }
         if id_matches(&name) {
-            push_related(&mut out, entry.path(), Confidence::High, "bundle identifier");
+            push_related(
+                &mut out,
+                entry.path(),
+                Confidence::High,
+                "bundle identifier",
+            );
         } else if name_matches(&name) {
             push_related(&mut out, entry.path(), Confidence::Low, "application name");
         }
@@ -392,7 +421,9 @@ pub fn related_files(app: &AppInfo, roots: &CleanupRoots) -> Vec<RelatedFile> {
         if name.starts_with('.') || name.starts_with("group.com.apple") {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else { continue };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         if !file_type.is_dir() {
             continue;
         }
@@ -433,7 +464,11 @@ pub fn related_files(app: &AppInfo, roots: &CleanupRoots) -> Vec<RelatedFile> {
 
 /// Build a removal plan for `app`. Refuses protected, Homebrew-managed, or
 /// currently running applications.
-pub fn build_plan(app: &AppInfo, roots: &CleanupRoots, running: &RunningApps) -> Result<RemovalPlan> {
+pub fn build_plan(
+    app: &AppInfo,
+    roots: &CleanupRoots,
+    running: &RunningApps,
+) -> Result<RemovalPlan> {
     if app.protected {
         return Err(MoxError::UnsafeOperation(format!(
             "{} is a protected system application",
@@ -466,7 +501,11 @@ pub fn build_plan(app: &AppInfo, roots: &CleanupRoots, running: &RunningApps) ->
 /// Execute a confirmed removal plan. The application bundle and every
 /// selected related file are re-validated immediately before being moved to
 /// the Trash; failures are reported, never silent.
-pub fn execute_plan(plan: &RemovalPlan, roots: &CleanupRoots, running: &RunningApps) -> Result<UninstallReport> {
+pub fn execute_plan(
+    plan: &RemovalPlan,
+    roots: &CleanupRoots,
+    running: &RunningApps,
+) -> Result<UninstallReport> {
     let _guard = safety::DestructiveGuard::acquire()?;
     if running.is_running(&plan.app) {
         return Err(MoxError::UnsafeOperation(format!(
@@ -514,7 +553,9 @@ pub fn execute_plan(plan: &RemovalPlan, roots: &CleanupRoots, running: &RunningA
             }
             Err(err) => {
                 report.failed += 1;
-                report.failures.push(format!("{}: {err}", related.path.display()));
+                report
+                    .failures
+                    .push(format!("{}: {err}", related.path.display()));
             }
         }
     }
