@@ -11,6 +11,13 @@ Inspired by [Mole](https://github.com/tw93/Mole), Mox focuses on simplicity, per
 > **Project Status:** Under development.
 >
 > **Primary Goal:** Build a complete, production-ready macOS CLI/TUI application with five integrated maintenance tools.
+>
+> **Implementation status (v0.1.0):** All five modules are implemented behind
+> the CLI and TUI described below, with the safety workflows of this
+> specification (dry-run default, Trash-only removal, re-validation before
+> every destructive step, hardware-gated fan control). See
+> [§20 Installation](#20-installation) for building from source and
+> [§20.1 Known limitations](#201-known-limitations) for platform notes.
 
 ---
 
@@ -1097,6 +1104,40 @@ The intended distribution methods are:
 - Build from source using Cargo.
 
 Do not publish installation commands that have not been tested.
+
+### Build from source
+
+Requires Rust stable and macOS for full functionality:
+
+```bash
+cargo build --release
+# Binary: target/release/mox
+```
+
+Run the checks locally before contributing:
+
+```bash
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo bench            # filesystem-scan benchmark
+```
+
+### 20.1 Known limitations
+
+- **macOS only.** The portable core compiles and tests on other platforms,
+  but every macOS integration (SMC fan monitoring, application discovery,
+  Library cleanup roots) reports `UnsupportedPlatform` elsewhere and the TUI
+  is only meaningful on a Mac.
+- **Fan control is read-only by design.** Manual RPM control is a
+  hardware-gated enhancement (§6): Mox never writes to the SMC. `mox fan`
+  reports fan speeds, limits, temperatures and the control mode; `mox fan
+  auto` only documents that macOS manages fan speed.
+- **Homebrew casks are not auto-removed.** Cask-managed applications are
+  detected and reported with `brew uninstall --cask <name>` guidance instead
+  of being deleted, per the package-manager ownership rules (§4).
+- **Cleanup and uninstall targets go to the Trash.** Nothing is deleted
+  permanently except an explicit "Empty Trash" confirmation.
 
 ---
 

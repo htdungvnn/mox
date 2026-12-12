@@ -31,6 +31,7 @@ pub struct TempInfo {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum FanMode {
     Auto,
     Forced,
@@ -46,9 +47,12 @@ pub struct FanStatus {
 }
 
 /// Manual fan control is disabled for safety (hardware-gated enhancement).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const MANUAL_CONTROL_SUPPORTED: bool = false;
 
-/// SMC value decoders. Pure functions so they are testable on any platform.
+/// SMC value decoders. Pure functions so they are testable on any platform;
+/// the macOS SMC reader is their production caller.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod decode {
     /// `fpe2`: big-endian fixed point with 2 fractional bits (fan RPM).
     pub fn fpe2(bytes: &[u8]) -> f64 {
@@ -96,6 +100,7 @@ pub mod decode {
 
 /// Common proximity/heatsink temperature sensors. Missing sensors are simply
 /// omitted from the report — SMC layouts differ between Mac models.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const TEMPERATURE_SENSORS: [(&str, &str); 5] = [
     ("TC0P", "CPU proximity"),
     ("TC0H", "CPU heatsink"),

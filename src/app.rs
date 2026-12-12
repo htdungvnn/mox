@@ -120,6 +120,12 @@ pub struct App {
     events_rx: Receiver<BgEvent>,
 }
 
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl App {
     pub fn new() -> Self {
         let (events_tx, events_rx) = channel();

@@ -254,7 +254,6 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &AnalyzerState, tick: usize) {
     .split(area);
 
     // Breadcrumb title.
-    let _ = glyph;
     let depth = state.path_stack.len();
     let crumb: Vec<String> = state
         .path_stack
@@ -398,12 +397,20 @@ fn draw_ready(frame: &mut Frame, area: Rect, state: &AnalyzerState) {
                     Theme::muted(),
                 )));
             }
+            let total = result.stats.total_size.max(1);
+            let bar_width = 12usize;
             let selected = state.sel.selected().unwrap_or(0);
             for (index, child) in children.iter().enumerate() {
                 let is_selected = index == selected;
-                let marker = if is_selected { "› " } else { "  " };
+                let marker = if is_selected {
+                    format!("{} ", glyph::CURSOR)
+                } else {
+                    "  ".to_string()
+                };
                 let icon = if child.is_dir { "▸" } else { " " };
-                let name = components::truncate(&child.name, width.saturating_sub(24));
+                let ratio = child.size as f64 / total as f64;
+                let pct = format!("{:>5.1}%", ratio * 100.0);
+                let name = components::truncate(&child.name, width.saturating_sub(28));
                 let mut spans = vec![
                     Span::styled(
                         format!("  {marker}"),
@@ -413,7 +420,15 @@ fn draw_ready(frame: &mut Frame, area: Rect, state: &AnalyzerState) {
                             Theme::muted()
                         },
                     ),
-                    Span::raw(format!("{icon} ")),
+                    Span::styled(
+                        crate::tui::theme::bar(ratio, bar_width),
+                        if is_selected {
+                            Theme::selected()
+                        } else {
+                            Theme::muted()
+                        },
+                    ),
+                    Span::raw(format!(" {pct} {icon}")),
                     Span::styled(
                         format!("{name:<width$}"),
                         if is_selected {
