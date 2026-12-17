@@ -31,6 +31,7 @@ pub enum Overlay {
 #[derive(Debug, Clone)]
 pub struct SetupWindowModel {
     pub audio_source: AudioSource,
+    /// Label of the configured input device (disconnected ones are marked).
     pub input_device: Option<String>,
     pub recognition_language: RecognitionLanguage,
     pub stt_model: Option<String>,
@@ -102,6 +103,8 @@ pub struct SetupWindow {
     overlay: Overlay,
     models: ModelManager,
     history: HistoryStore,
+    /// Microphone list shown in the device picker.
+    input_devices: Vec<mox_core::audio::AudioDeviceInfo>,
     /// Whether first-run onboarding was dismissed.
     first_run_done: bool,
     /// True while a repaint timer is scheduled (downloads, pairing, speech).
@@ -118,6 +121,7 @@ impl SetupWindow {
             overlay: Overlay::None,
             models,
             history,
+            input_devices: Vec::new(),
             first_run_done: false,
             ticking: false,
         }
@@ -131,6 +135,11 @@ impl SetupWindow {
     /// Replace the runtime (used by the app binary and tests).
     pub fn with_runtime(mut self, runtime: Runtime) -> Self {
         self.runtime = runtime;
+        // Populate the device picker with the current CoreAudio list so a
+        // saved device is recognized (or reported missing) from first paint.
+        self.runtime.refresh_input_devices();
+        self.input_devices = self.runtime.input_devices().to_vec();
+        self.model.input_device = self.runtime.selected_input_device_label();
         self
     }
 
@@ -155,6 +164,8 @@ impl SetupWindow {
     /// Sync presentation state from the runtime's current snapshot.
     fn sync_from_runtime(&mut self) {
         let snapshot = self.runtime.snapshot();
+        self.input_devices = self.runtime.input_devices().to_vec();
+        self.model.input_device = self.runtime.selected_input_device_label();
         self.model.engine = snapshot.engine;
         self.model.browser = snapshot.browser;
         self.model.audio_level = snapshot.audio_level;
@@ -476,13 +487,36 @@ impl SetupWindow {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(mono(
-                        self.model
-                            .input_device
-                            .clone()
-                            .unwrap_or_else(|| "Default input device".to_owned()),
-                        tokens::TEXT_MUTED,
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(mono(
+                                self.runtime
+                                    .selected_input_device_label()
+                                    .unwrap_or_else(|| "Default input device".to_owned()),
+                                if self.runtime.unavailable_input_device().is_some() {
+                                    tokens::ERROR_RED
+                                } else {
+                                    tokens::TEXT_MUTED
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .id("mox-input-device-picker")
+                                    .text_size(px(13.0))
+                                    .text_color(surface(tokens::TEXT_MUTED))
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(surface(tokens::TEXT_PRIMARY)))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.runtime.refresh_input_devices();
+                                        this.sync_from_runtime();
+                                        cx.notify();
+                                    }))
+                                    .child("⟳"),
+                            ),
+                    )
                     .child(tag(
                         self.model.stt.label(),
                         if self.model.vad_active {
@@ -979,10 +1013,67 @@ impl SetupWindow {
                         )
                         .child(mono(value, tokens::TEXT_MUTED))
                 };
+                let device_option =
+                    |id: Option<String>, label: String, selected: bool, cx: &mut Context<Self>| {
+                        div()
+                            .id(format!("mox-device-{}", id.as_deref().unwrap_or("default")))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_2()
+                            .rounded_sm()
+                            .bg(surface(if selected {
+                                tokens::CARD_HOVER
+                            } else {
+                                tokens::BG
+                            }))
+                            .border_1()
+                            .border_color(surface(if selected {
+                                tokens::ACCENT_BLUE
+                            } else {
+                                tokens::BORDER
+                            }))
+                            .cursor_pointer()
+                            .text_size(px(13.0))
+                            .text_color(surface(tokens::TEXT_PRIMARY))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if let Err(error) = this.runtime.select_input_device(id.clone()) {
+                                    this.model.error = Some(error.to_string());
+                                }
+                                this.sync_from_runtime();
+                                cx.notify();
+                            }))
+                            .child(label)
+                            .child(if selected {
+                                mono("selected", tokens::ACCENT_BLUE)
+                            } else {
+                                mono("", tokens::TEXT_MUTED)
+                            })
+                    };
+                let selected_device = self.runtime.selected_input_device().map(str::to_owned);
+                let mut devices = div().flex().flex_col().gap_1();
+                devices = devices.child(device_option(
+                    None,
+                    "System default input".to_owned(),
+                    selected_device.is_none(),
+                    cx,
+                ));
+                for device in &self.input_devices {
+                    let marker = if device.is_default { " · default" } else { "" };
+                    devices = devices.child(device_option(
+                        Some(device.id.clone()),
+                        format!("{}{marker}", device.name),
+                        selected_device.as_deref() == Some(device.id.as_str()),
+                        cx,
+                    ));
+                }
                 let body = div()
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .child(section_label("Input Device"))
+                    .child(devices)
                     .child(setting("Audio Preferences", "16 kHz · VAD 0.50".to_owned()))
                     .child(setting(
                         "Recognition Language",

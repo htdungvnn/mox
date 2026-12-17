@@ -144,20 +144,51 @@ pub enum OriginDecision {
 /// - `chrome-extension://<id>` (Chrome and Chromium-based browsers)
 /// - `moz-extension://<id>` (Firefox, future)
 /// - `http://localhost:*` / `http://127.0.0.1:*` for local development tools.
+///
+/// The scheme and host are matched exactly (after a case-insensitive scheme
+/// comparison); a lookalike such as `http://localhost.evil.example` is
+/// rejected.
 pub fn validate_origin(origin: Option<&str>) -> OriginDecision {
     let Some(origin) = origin else {
         return OriginDecision::Missing;
     };
     let origin = origin.trim();
-    let allowed = origin.starts_with("chrome-extension://")
-        || origin.starts_with("moz-extension://")
-        || origin.starts_with("http://localhost")
-        || origin.starts_with("http://127.0.0.1");
+    let lowered = origin.to_ascii_lowercase();
+    let allowed = extension_origin(&lowered) || loopback_origin(&lowered);
     if allowed {
         OriginDecision::Allowed
     } else {
         OriginDecision::Rejected
     }
+}
+
+/// `chrome-extension://<id>` or `moz-extension://<id>` with a non-empty id.
+fn extension_origin(origin: &str) -> bool {
+    ["chrome-extension://", "moz-extension://"]
+        .iter()
+        .any(|scheme| {
+            origin
+                .strip_prefix(scheme)
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+        })
+}
+
+/// `http://localhost[:port]` or `http://127.0.0.1[:port]`, nothing else.
+fn loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+            host
+        }
+        None => authority,
+    };
+    host == "localhost" || host == "127.0.0.1"
 }
 
 /// Constant-time byte comparison. Length differences return false promptly,
@@ -254,6 +285,37 @@ mod tests {
             OriginDecision::Rejected
         );
         assert_eq!(validate_origin(None), OriginDecision::Missing);
+    }
+
+    #[test]
+    fn origin_validation_rejects_lookalike_hosts() {
+        for rejected in [
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "https://localhost",
+            "http://localhost:notaport",
+            "chrome-extension://",
+            "chrome-extension://id/path",
+            "null",
+        ] {
+            assert_eq!(
+                validate_origin(Some(rejected)),
+                OriginDecision::Rejected,
+                "{rejected} must be rejected"
+            );
+        }
+        for allowed in [
+            "chrome-extension://abcdefghijklmnop",
+            "http://localhost:9420",
+            "http://127.0.0.1",
+            "HTTP://LOCALHOST:3000",
+        ] {
+            assert_eq!(
+                validate_origin(Some(allowed)),
+                OriginDecision::Allowed,
+                "{allowed} must be allowed"
+            );
+        }
     }
 
     #[test]

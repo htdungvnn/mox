@@ -323,7 +323,16 @@ impl QwenEngine {
                     .map_err(|error| TranslationError::Inference(error.to_string()))?;
             }
 
-            let candidate = clean_output(&output)?;
+            // An empty reply is retried once like a language drift: a short
+            // input can make the model emit EOS immediately on the first try.
+            let candidate = match clean_output(&output) {
+                Ok(candidate) => candidate,
+                Err(_error) if attempt == 0 => {
+                    attempt += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if looks_vietnamese(&candidate) && !has_cjk(&candidate) {
                 break (candidate, tokens.len(), generated);
             }

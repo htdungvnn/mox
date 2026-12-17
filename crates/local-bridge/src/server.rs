@@ -56,6 +56,11 @@ const READ_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Idle timeout: a client that sends nothing (not even pings) is dropped.
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Maximum simultaneous client connections. Only the extension (and a local
+/// development tool or two) should ever connect; excess sockets are closed
+/// immediately so unauthenticated clients cannot spawn unbounded threads.
+pub const MAX_CLIENTS: usize = 8;
+
 /// Bridge configuration.
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
@@ -311,8 +316,25 @@ impl BridgeServer {
                                 let config = config.clone();
                                 let outboxes = Arc::clone(&outboxes_for_acceptor);
                                 let connections = Arc::clone(&acceptor_connections);
-                                if let Ok(clone) = stream.try_clone() {
-                                    lock(&connections).push(clone);
+                                {
+                                    // Enforce the connection cap before
+                                    // spawning a thread for this socket.
+                                    let mut live = lock(&connections);
+                                    live.retain(|stream| {
+                                        stream.set_nonblocking(true).is_ok()
+                                            && !matches!(stream.peek(&mut [0u8; 1]), Ok(0))
+                                    });
+                                    if live.len() >= MAX_CLIENTS {
+                                        acceptor_shared
+                                            .rejected_connections
+                                            .fetch_add(1, Ordering::SeqCst);
+                                        drop(live);
+                                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                                        continue;
+                                    }
+                                    if let Ok(clone) = stream.try_clone() {
+                                        live.push(clone);
+                                    }
                                 }
                                 let _ = thread::Builder::new()
                                     .name(format!("mox-bridge-client-{next_id}"))
@@ -351,6 +373,9 @@ impl BridgeServer {
         let connections: Vec<TcpStream> = lock(&self.connections).drain(..).collect();
         for stream in connections {
             let _ = stream.shutdown(std::net::Shutdown::Both);
+            // Wake a reader blocked in `accept`/`read` immediately instead of
+            // waiting for the next poll interval.
+            let _ = stream.set_nonblocking(true);
         }
         if let Some(acceptor) = self.acceptor.take() {
             let _ = acceptor.join();
