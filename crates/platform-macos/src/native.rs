@@ -123,10 +123,12 @@ pub fn device_info(
 
 /// Holds the pipeline callback between `start` and `stop` so an OS-owned
 /// thread can invoke it without borrowing the backend.
+#[cfg(target_os = "macos")]
 pub(crate) struct CallbackSlot<T> {
     inner: std::sync::Mutex<Option<T>>,
 }
 
+#[cfg(target_os = "macos")]
 impl<T> CallbackSlot<T> {
     pub(crate) fn new() -> Self {
         Self {
@@ -154,12 +156,14 @@ impl<T> CallbackSlot<T> {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl<T> Default for CallbackSlot<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(target_os = "macos")]
 impl<T> std::fmt::Debug for CallbackSlot<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CallbackSlot(..)")
@@ -167,6 +171,7 @@ impl<T> std::fmt::Debug for CallbackSlot<T> {
 }
 
 /// Assemble a [`CapturedBuffer`] from per-channel byte slices.
+#[cfg(target_os = "macos")]
 pub(crate) fn captured_from_channels(
     channels: &[&[u8]],
     format: PcmFormat,

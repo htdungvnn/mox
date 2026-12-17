@@ -277,6 +277,8 @@ pub fn frame_counter(stats: &CaptureStats) -> u64 {
 }
 
 /// Shared mutex helper used by the backends.
+// Only exercised by the macOS backends and by tests; unused in non-macOS lib builds.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
