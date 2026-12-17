@@ -1,12 +1,22 @@
 //! Small reusable GPUI building blocks matching the Stitch design language.
 
-use gpui::{div, prelude::*, px, Div, FontWeight, Hsla, SharedString, Stateful};
+use gpui::{div, prelude::*, px, Div, FontWeight, Hsla, SharedString, Stateful, Styled};
 
-use crate::tokens;
+use crate::{assets::Icon, tokens};
 
 /// Solid background color.
 pub fn surface(token: u32) -> Hsla {
     tokens::color(token).into()
+}
+
+/// A monochrome SVG icon, tinted with `color`.
+pub fn icon(icon: Icon, size: f32, color: u32) -> impl IntoElement {
+    gpui::svg()
+        .path(icon.path())
+        .w(px(size))
+        .h(px(size))
+        .flex_none()
+        .text_color(surface(color))
 }
 
 /// A bordered card container (`rounded-md bg-card border border-border`).
@@ -73,49 +83,36 @@ pub fn tag(text: impl Into<SharedString>, tint: u32, on_tint: u32) -> Div {
 }
 
 /// Primary button (`bg-accent-blue text-on-accent-blue rounded`).
-pub fn primary_button(label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id("mox-primary-button")
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .w_full()
-        .px_4()
-        .py_2()
-        .rounded_md()
+pub fn primary_button(label: impl IntoElement) -> Stateful<Div> {
+    button_shell("mox-primary-button", label)
         .bg(surface(tokens::ACCENT_BLUE))
         .text_color(surface(tokens::ON_ACCENT_BLUE))
         .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
         .hover(|style| style.opacity(0.9))
-        .child(label.into())
 }
 
 /// Secondary button (`bg-card border border-border`).
-pub fn secondary_button(label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id("mox-secondary-button")
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .rounded_md()
+pub fn secondary_button(label: impl IntoElement) -> Stateful<Div> {
+    button_shell("mox-secondary-button", label)
         .bg(surface(tokens::CARD))
         .border_1()
         .border_color(surface(tokens::BORDER))
         .text_color(surface(tokens::TEXT_PRIMARY))
-        .cursor_pointer()
         .hover(|style| style.bg(surface(tokens::CARD_HOVER)))
-        .child(label.into())
 }
 
 /// Danger-tinted button used for Stop.
-pub fn danger_button(label: impl Into<SharedString>) -> Stateful<Div> {
+pub fn danger_button(label: impl IntoElement) -> Stateful<Div> {
+    button_shell("mox-danger-button", label)
+        .bg(surface(tokens::ERROR_RED_TINT))
+        .border_1()
+        .border_color(surface(tokens::ERROR_RED))
+        .text_color(surface(tokens::ON_ERROR_RED_TINT))
+}
+
+fn button_shell(id: &'static str, label: impl IntoElement) -> Stateful<Div> {
     div()
-        .id("mox-danger-button")
+        .id(id)
         .flex()
         .items_center()
         .justify_center()
@@ -123,12 +120,8 @@ pub fn danger_button(label: impl Into<SharedString>) -> Stateful<Div> {
         .px_3()
         .py_2()
         .rounded_md()
-        .bg(surface(tokens::ERROR_RED_TINT))
-        .border_1()
-        .border_color(surface(tokens::ERROR_RED))
-        .text_color(surface(tokens::ON_ERROR_RED_TINT))
         .cursor_pointer()
-        .child(label.into())
+        .child(label)
 }
 
 /// Footer-style small action (`px-2 py-1 rounded-sm bg-bg border`).
