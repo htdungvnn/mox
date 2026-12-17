@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { SubtitleStore, formatClock } from "../src/shared/store.js";
+import type { SubtitleEvent } from "../src/shared/protocol.js";
+
+function event(overrides: Partial<SubtitleEvent> = {}): SubtitleEvent {
+  return {
+    type: "subtitle",
+    protocol_version: 1,
+    session_id: "session-1",
+    segment_id: 1,
+    stage: "instant",
+    revision: 1,
+    start_ms: 100,
+    end_ms: 900,
+    language: { kind: "english" },
+    original: "hello",
+    vietnamese: "xin chào",
+    state: "provisional",
+    ...overrides,
+  };
+}
+
+test("instant revisions increase monotonically", () => {
+  const store = new SubtitleStore(5);
+  store.bindSession("session-1");
+  assert.equal(store.apply(event({ revision: 1 }), "EN").accepted, true);
+  assert.equal(store.apply(event({ revision: 2 }), "EN").accepted, true);
+  assert.deepEqual(store.apply(event({ revision: 2 }), "EN"), {
+    accepted: false,
+    reason: "stale_revision",
+  });
+  assert.deepEqual(store.apply(event({ revision: 1 }), "EN"), {
+    accepted: false,
+    reason: "stale_revision",
+  });
+});
+
+test("final supersedes instant and blocks further updates", () => {
+  const store = new SubtitleStore(5);
+  store.bindSession("session-1");
+  store.apply(event({ revision: 1 }), "EN");
+  assert.equal(store.instantEvent?.revision, 1);
+  assert.equal(
+    store.apply(event({ revision: 2, stage: "final", state: "finalized" }), "EN").accepted,
+    true,
+  );
+  assert.equal(store.instantEvent, null);
+  assert.deepEqual(store.apply(event({ revision: 3 }), "EN"), {
+    accepted: false,
+    reason: "already_final",
+  });
+  assert.equal(store.finals.length, 1);
+});
+
+test("foreign session events are rejected after binding", () => {
+  const store = new SubtitleStore(5);
+  store.bindSession("session-a");
+  assert.deepEqual(store.apply(event({ session_id: "session-b" }), "EN"), {
+    accepted: false,
+    reason: "foreign_session",
+  });
+});
+
+test("rebinding to a new session resets state", () => {
+  const store = new SubtitleStore(5);
+  store.bindSession("session-a");
+  store.apply(event({ revision: 4 }), "EN");
+  store.bindSession("session-b");
+  assert.equal(store.instantEvent, null);
+  assert.equal(store.apply(event({ session_id: "session-b", revision: 1 }), "EN").accepted, true);
+});
+
+test("final panel keeps a bounded chronological window", () => {
+  const store = new SubtitleStore(3);
+  store.bindSession("session-1");
+  for (let segment = 1; segment <= 5; segment += 1) {
+    store.apply(
+      event({ segment_id: segment, revision: 1, stage: "final", state: "finalized" }),
+      "EN",
+    );
+  }
+  assert.deepEqual(
+    store.finals.map((entry) => entry.segmentId),
+    [3, 4, 5],
+  );
+});
+
+test("invalid timing is rejected", () => {
+  const store = new SubtitleStore(5);
+  assert.deepEqual(store.apply(event({ start_ms: 500, end_ms: 100 }), "EN"), {
+    accepted: false,
+    reason: "invalid",
+  });
+});
+
+test("formatClock renders mm:ss and hh:mm:ss", () => {
+  assert.equal(formatClock(84_000), "01:24");
+  assert.equal(formatClock(3_725_000), "01:02:05");
+  assert.equal(formatClock(-5), "00:00");
+});

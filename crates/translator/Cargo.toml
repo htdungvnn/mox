@@ -1,0 +1,15 @@
+[package]
+name = "mox-translator"
+description = "Dual-layer translation coordination for mox (llama.cpp integration point)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+mox-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

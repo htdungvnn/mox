@@ -1,0 +1,22 @@
+//! GPUI Setup & Control window.
+//!
+//! Layout and visual tokens follow the Stitch design "1 · GPUI Setup &
+//! Control" (project `mox`, screen `node_18408925469043494640`):
+//!
+//! - Header with title, backend status, extension status, settings.
+//! - Audio source card.
+//! - Two model rows (speech recognition, translation).
+//! - Translation settings card (source language, Instant/Final).
+//! - Primary action area (Start / Pause / Stop).
+//! - Footer with transcript history, export, and settings entry points.
+//!
+//! This crate only owns presentation state; inference and capture live in
+//! other crates and are wired in by `app`.
+
+#![forbid(unsafe_code)]
+
+pub mod components;
+pub mod setup_window;
+pub mod tokens;
+
+pub use setup_window::SetupWindow;
