@@ -16,9 +16,11 @@
 #![forbid(unsafe_code)]
 
 pub mod components;
+pub mod models;
 pub mod runtime;
 pub mod setup_window;
 pub mod tokens;
 
+pub use models::{JobState, ModelManager, ModelRow};
 pub use runtime::{Runtime, RuntimeError, RuntimeSnapshot};
 pub use setup_window::SetupWindow;

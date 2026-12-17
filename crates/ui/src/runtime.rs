@@ -28,13 +28,17 @@ use std::{
 };
 
 use mox_core::{
+    config::AppConfig,
+    history::FinalTranscriptEntry,
     ids::{Revision, SegmentId, SessionId},
+    metrics::PipelineLatency,
     pipeline::{SpeechStream, SpeechUpdate, StreamConfig, SubtitleAssembler},
     session::{BrowserConnectionStatus, EngineStatus, TranslationSession},
+    settings::SettingsStore,
     speech::SpeechSegmentKind,
     translation::TranslationPurpose,
-    AudioFrame, AudioFrameSink, AudioSource, Language, SampleRate, SttError, SubtitleEvent,
-    VadFrame,
+    AudioFrame, AudioFrameSink, AudioSource, HistoryStore, Language, SampleRate, SttError,
+    SubtitleEvent, SubtitleTiming, VadFrame,
 };
 use mox_local_bridge::{BridgeConfig, BridgePublisher, BridgeServer, BridgeStatus, PairingSecret};
 use mox_platform_macos::{
@@ -136,6 +140,8 @@ pub enum RuntimeError {
     Translation(String),
     #[error("no session is active")]
     NoSession,
+    #[error("settings could not be saved: {0}")]
+    Settings(String),
 }
 
 /// Shared state written by the speech worker and read by the UI.
@@ -146,6 +152,33 @@ struct Metrics {
     partials: AtomicU64,
     finals: AtomicU64,
     segments: AtomicU64,
+}
+
+/// Mutex-guarded latency trackers (a Mutex, not atomics, because percentiles
+/// need the full sample window).
+#[derive(Debug, Default)]
+struct Latencies {
+    pipeline: PipelineLatency,
+}
+
+/// Timeline of one speech segment, filled in as it moves through the worker.
+#[derive(Debug, Clone, Copy, Default)]
+struct StageTiming {
+    capture: Duration,
+    vad: Duration,
+    stt: Duration,
+}
+
+impl StageTiming {
+    /// Session-relative milliseconds for the wire format.
+    fn millis(&self) -> SubtitleTiming {
+        SubtitleTiming {
+            capture_ms: self.capture.as_millis() as u64,
+            vad_ms: self.vad.as_millis() as u64,
+            stt_ms: self.stt.as_millis() as u64,
+            ..SubtitleTiming::default()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -293,12 +326,21 @@ struct WorkerContext {
     metrics: Arc<Metrics>,
     last_subtitle: Arc<std::sync::Mutex<Option<String>>>,
     translation_stats: Arc<std::sync::Mutex<ServiceStats>>,
+    latencies: Arc<std::sync::Mutex<Latencies>>,
+    history: Option<HistoryStore>,
+    origin: Instant,
+    /// Timeline per open segment, keyed by segment id.
+    stage_timings: std::collections::HashMap<SegmentId, StageTiming>,
 }
 
 impl WorkerContext {
     /// Run one recognizer result into subtitle events.
     fn transcribe(&mut self, update: SpeechUpdate) {
         self.status.set(SttState::Transcribing);
+        // Audio capture and VAD timestamps for this segment (session-relative).
+        let timing = self.stage_timings.entry(update.segment_id).or_default();
+        timing.capture = update.speech_start;
+        timing.vad = self.origin.elapsed();
         let result = match update.kind {
             SpeechSegmentKind::Partial => self.whisper.transcribe_partial(
                 update.segment_id,
@@ -321,6 +363,9 @@ impl WorkerContext {
         if segment.is_empty() {
             self.status.set(SttState::Listening);
             return;
+        }
+        if let Some(timing) = self.stage_timings.get_mut(&update.segment_id) {
+            timing.stt = self.origin.elapsed();
         }
         let language = segment.language.clone();
         let purpose = match update.kind {
@@ -374,7 +419,34 @@ impl WorkerContext {
         self.status.set(SttState::Listening);
     }
 
-    fn publish(&mut self, event: SubtitleEvent) {
+    fn publish(&mut self, mut event: SubtitleEvent) {
+        // Stamp the processing timeline before delivery. Translation time is
+        // now; bridge delivery happens immediately after.
+        let now = self.origin.elapsed();
+        let base = self
+            .stage_timings
+            .get(&event.segment_id)
+            .copied()
+            .unwrap_or_default();
+        let timing = SubtitleTiming {
+            translation_ms: now.as_millis() as u64,
+            delivered_ms: now.as_millis() as u64,
+            ..base.millis()
+        };
+        SubtitleAssembler::with_timing(&mut event, timing);
+        if let Some(history) = self.history.as_ref() {
+            if let Some(entry) = FinalTranscriptEntry::from_event(&event) {
+                if let Err(error) = history.append(&entry) {
+                    eprintln!("[mox-speech] history append failed: {error}");
+                }
+            }
+        }
+        if event.stage == mox_core::SubtitleStage::Final {
+            self.stage_timings.remove(&event.segment_id);
+        }
+        if let Ok(mut latencies) = self.latencies.lock() {
+            latencies.pipeline.record(event.stage, timing.end_to_end());
+        }
         if self.publisher.publish(event.clone()) {
             self.metrics.subtitles.fetch_add(1, Ordering::Relaxed);
             match event.stage {
@@ -457,6 +529,10 @@ pub struct Runtime {
     translation_model_path: Option<PathBuf>,
     recognition_language: Option<Language>,
     translation_stats: Arc<std::sync::Mutex<ServiceStats>>,
+    latencies: Arc<std::sync::Mutex<Latencies>>,
+    config: AppConfig,
+    settings: Option<SettingsStore>,
+    history: Option<HistoryStore>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -499,7 +575,65 @@ impl Runtime {
             translation_model_path: None,
             recognition_language: None,
             translation_stats: Arc::new(std::sync::Mutex::new(ServiceStats::default())),
+            latencies: Arc::new(std::sync::Mutex::new(Latencies::default())),
+            config: AppConfig::default(),
+            settings: None,
+            history: None,
         }
+    }
+
+    /// Apply persisted settings (audio source, languages, model choices) and
+    /// remember the store so later changes can be saved.
+    pub fn with_settings(mut self, store: SettingsStore, config: AppConfig) -> Self {
+        self.apply_config(&config);
+        self.settings = Some(store);
+        self
+    }
+
+    /// Persist finalized transcripts to `store`.
+    pub fn with_history(mut self, store: HistoryStore) -> Self {
+        self.history = Some(store);
+        self
+    }
+
+    /// Current configuration.
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    /// Copy user-facing settings into the runtime's operating state.
+    pub fn apply_config(&mut self, config: &AppConfig) {
+        self.config = config.clone();
+        self.capture_source = config.audio.source;
+        self.recognition_language = config.audio.recognition_language.hint();
+        if config.browser.port != 0 {
+            self.bridge_port = config.browser.port;
+            self.bridge_address = format!("ws://127.0.0.1:{}", config.browser.port);
+        }
+    }
+
+    /// Change one setting and save it when a store is attached.
+    pub fn update_config(
+        &mut self,
+        change: impl FnOnce(&mut AppConfig),
+    ) -> Result<(), RuntimeError> {
+        let mut config = self.config.clone();
+        change(&mut config);
+        self.apply_config(&config);
+        if let Some(store) = &self.settings {
+            store
+                .save(&self.config)
+                .map_err(|error| RuntimeError::Settings(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Latency statistics for the UI (p50/p95 per subtitle stage).
+    pub fn latency(&self) -> PipelineLatency {
+        self.latencies
+            .lock()
+            .map(|latencies| latencies.pipeline.clone())
+            .unwrap_or_default()
     }
 
     /// Override the loopback bridge port (configuration or tests). `0` lets the
@@ -532,6 +666,17 @@ impl Runtime {
     pub fn with_recognition_language(mut self, language: Option<Language>) -> Self {
         self.recognition_language = language;
         self
+    }
+
+    /// Choose the model files to load (active selections from the Model
+    /// Manager). `None` keeps the current resolution from the model root.
+    pub fn set_models(&mut self, stt: Option<PathBuf>, translation: Option<PathBuf>) {
+        if stt.is_some() {
+            self.stt_model_path = stt;
+        }
+        if translation.is_some() {
+            self.translation_model_path = translation;
+        }
     }
 
     pub fn model_root(&self) -> Option<&std::path::Path> {
@@ -800,6 +945,10 @@ impl Runtime {
             metrics: Arc::clone(&self.metrics),
             last_subtitle: Arc::clone(&self.last_subtitle),
             translation_stats: Arc::clone(&self.translation_stats),
+            latencies: Arc::clone(&self.latencies),
+            history: self.history.clone(),
+            origin: self.origin,
+            stage_timings: std::collections::HashMap::new(),
         };
         let worker_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()

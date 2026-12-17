@@ -21,7 +21,7 @@ use crate::{
     ids::{Revision, SegmentId, SessionId},
     language::Language,
     speech::SpeechSegmentKind,
-    subtitle::{SegmentTracker, SubtitleEvent},
+    subtitle::{SegmentTracker, SubtitleEvent, SubtitleTiming},
     vad::{SpeechRun, SpeechSegmenter, VadConfig, VadFrame},
 };
 
@@ -461,6 +461,11 @@ impl SubtitleAssembler {
     /// True once the segment has a final event.
     pub fn is_finalized(&self, segment_id: SegmentId) -> bool {
         self.tracker.is_finalized(segment_id)
+    }
+
+    /// Attach a processing timeline just before the event is delivered.
+    pub fn with_timing(event: &mut SubtitleEvent, timing: SubtitleTiming) {
+        event.timing = Some(timing);
     }
 }
 

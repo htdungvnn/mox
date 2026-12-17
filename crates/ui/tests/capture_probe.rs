@@ -128,7 +128,10 @@ fn runtime_capture_produces_translated_subtitles_when_permitted() {
     };
     let mut runtime = mox_ui::Runtime::new()
         .with_bridge_port(0)
-        .with_model_root(&root);
+        .with_model_root(&root)
+        .with_history(mox_core::HistoryStore::new(
+            std::env::temp_dir().join(format!("mox-probe-history-{}", std::process::id())),
+        ));
     runtime.start().expect("session");
     runtime.start_capture().expect("capture");
     let started = std::time::Instant::now();
@@ -147,6 +150,13 @@ fn runtime_capture_produces_translated_subtitles_when_permitted() {
     player.wait().ok();
     runtime.stop();
     let metrics = runtime.metrics();
+    let latency = runtime.latency();
+    let history_dir =
+        std::env::temp_dir().join(format!("mox-probe-history-{}", std::process::id()));
+    let persisted: usize = mox_core::HistoryStore::new(&history_dir)
+        .sessions()
+        .map(|sessions| sessions.iter().map(|s| s.entries).sum())
+        .unwrap_or(0);
     let rss_kb = Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()
@@ -155,11 +165,21 @@ fn runtime_capture_produces_translated_subtitles_when_permitted() {
         .and_then(|text| text.trim().parse::<u64>().ok())
         .unwrap_or(0);
     eprintln!(
-        "runtime: metrics={metrics:?} first_final={first_final:?} peak_rss={} MiB",
-        rss_kb / 1024
+        "runtime: metrics={metrics:?} first_final={first_final:?} peak_rss={} MiB \
+         final_p50={:?} final_p95={:?} persisted_entries={persisted}",
+        rss_kb / 1024,
+        latency.final_.summary().p50,
+        latency.final_.summary().p95
     );
     assert!(metrics.partials > 0, "Instant subtitles are produced");
     assert!(metrics.finals > 0, "a Final subtitle is produced");
+    assert_eq!(
+        latency.final_.summary().count as u64,
+        metrics.finals,
+        "every published Final is recorded in the latency tracker"
+    );
+    assert!(persisted >= 1, "finalized entries are persisted to history");
+    std::fs::remove_dir_all(&history_dir).ok();
 }
 
 #[test]

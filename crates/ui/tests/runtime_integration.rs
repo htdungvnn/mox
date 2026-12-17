@@ -244,3 +244,40 @@ fn standalone_bridge_can_be_shared_across_threads() {
 }
 
 use mox_core::SubtitleEvent;
+
+#[test]
+fn settings_apply_to_the_runtime_and_persist() {
+    let dir = std::env::temp_dir().join(format!("mox-rt-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = mox_core::SettingsStore::in_dir(&dir);
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_settings(store.clone(), mox_core::config::AppConfig::default());
+    assert_eq!(runtime.capture_source(), mox_core::AudioSource::SystemAudio);
+
+    runtime
+        .update_config(|config| {
+            config.audio.source = mox_core::AudioSource::Microphone;
+            config.audio.recognition_language = mox_core::RecognitionLanguage::Japanese;
+            config.subtitles.font_scale = 1.25;
+        })
+        .expect("update");
+    assert_eq!(runtime.capture_source(), mox_core::AudioSource::Microphone);
+
+    // A fresh runtime sees the saved values.
+    let loaded = store.load().expect("load").config;
+    let reopened = Runtime::new()
+        .with_bridge_port(0)
+        .with_settings(store, loaded);
+    assert_eq!(reopened.capture_source(), mox_core::AudioSource::Microphone);
+    assert_eq!(reopened.config().subtitles.font_scale, 1.25);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn latency_summary_is_available_from_the_runtime() {
+    let runtime = Runtime::new().with_bridge_port(0);
+    let latency = runtime.latency();
+    assert_eq!(latency.final_.summary().count, 0);
+    assert_eq!(latency.instant.summary().label(), "no samples yet");
+}

@@ -77,6 +77,46 @@ pub struct SubtitleEvent {
     pub original: String,
     pub vietnamese: String,
     pub state: SubtitleState,
+    /// Optional processing timeline (SPEC §18.3). Absent in events built by
+    /// older paths, so clients must treat it as optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<SubtitleTiming>,
+}
+
+/// Per-stage processing timeline for one subtitle event.
+///
+/// Every field is milliseconds since the session started, so a client can
+/// compute the latency of each pipeline stage and the end-to-end total
+/// without sharing a clock with the engine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleTiming {
+    /// Audio capture of the segment's first sample.
+    pub capture_ms: u64,
+    /// Silero VAD marked the segment's speech run closed.
+    pub vad_ms: u64,
+    /// The stage's transcript was finalized by whisper.cpp.
+    pub stt_ms: u64,
+    /// The stage's translation completed.
+    pub translation_ms: u64,
+    /// The event was handed to the loopback bridge.
+    pub delivered_ms: u64,
+}
+
+impl SubtitleTiming {
+    /// Speech recognition latency: segment close to whisper decode.
+    pub fn stt_latency(&self) -> Duration {
+        Duration::from_millis(self.stt_ms.saturating_sub(self.vad_ms))
+    }
+
+    /// Translation latency after the transcript was available.
+    pub fn translation_latency(&self) -> Duration {
+        Duration::from_millis(self.translation_ms.saturating_sub(self.stt_ms))
+    }
+
+    /// End-to-end latency from the first captured sample to bridge delivery.
+    pub fn end_to_end(&self) -> Duration {
+        Duration::from_millis(self.delivered_ms.saturating_sub(self.capture_ms))
+    }
 }
 
 /// Marker for the `type` field of subtitle messages.
@@ -113,6 +153,7 @@ impl SubtitleEvent {
             original: original.into(),
             vietnamese: vietnamese.into(),
             state: SubtitleState::Provisional,
+            timing: None,
         }
     }
 
@@ -142,6 +183,7 @@ impl SubtitleEvent {
             original: original.into(),
             vietnamese: vietnamese.into(),
             state: SubtitleState::Finalized,
+            timing: None,
         }
     }
 
