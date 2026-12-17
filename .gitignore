@@ -1,0 +1,106 @@
+# ============================================================
+# MOX - Rust + GPUI + Browser Extension + GitHub Pages
+# ============================================================
+
+# Rust / Cargo
+/target/
+**/target/
+*.rs.bk
+
+# Browser Extension
+/extension/node_modules/
+/extension/dist/
+/extension/coverage/
+*.tsbuildinfo
+
+# Node / npm
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-store/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.fseventsd
+
+# Windows
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Linux
+*~
+.directory
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Editor temporary files
+*.swp
+*.swo
+*.bak
+*.tmp
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Secrets / credentials
+*.pem
+*.p12
+*.pfx
+*.secret
+credentials.json
+secrets.json
+
+# Local AI models
+/models/
+/data/models/
+/cache/models/
+*.gguf
+*.ggml
+*.safetensors
+
+# Local application data
+/data/
+/cache/
+/logs/
+/sessions/
+/transcripts/
+
+# Local databases
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# Logs
+*.log
+
+# Test / profiling outputs
+/coverage/
+/reports/
+*.profraw
+*.profdata
+perf.data
+perf.data.old
+
+# Local agent state
+.cursor/index/
+.cursor/cache/
+.claude/settings.local.json
+
+# Local configuration overrides
+*.local
+*.local.json
+config.local.toml
+settings.local.toml
