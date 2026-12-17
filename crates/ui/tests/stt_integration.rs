@@ -322,6 +322,26 @@ fn final_subtitle_reaches_the_browser_client() {
             break;
         }
     }
+    // Flush the trailing speech run, exactly as the runtime does on Stop:
+    // speech that ends without trailing silence is still finalized.
+    if final_event.is_none() {
+        for update in stream.finish() {
+            if update.kind != SpeechSegmentKind::Final {
+                continue;
+            }
+            let Ok(segment) = whisper.transcribe_final(update.segment_id, &update.audio, None)
+            else {
+                continue;
+            };
+            if segment.is_empty() {
+                continue;
+            }
+            final_event = assembler.final_(&update, segment.language, &segment.text, &segment.text);
+            if final_event.is_some() {
+                break;
+            }
+        }
+    }
     let event = final_event.expect("a final transcript");
     assert!(publisher.publish(event));
 

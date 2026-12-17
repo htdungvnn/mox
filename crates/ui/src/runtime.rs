@@ -214,6 +214,15 @@ impl SttStatus {
 struct CaptureSink {
     sender: mpsc::SyncSender<AudioFrame>,
     resampler: LinearResampler,
+    /// Start of the next resampled frame on the delivered 16 kHz timeline.
+    ///
+    /// Resampling changes the sample count per chunk, so the input frame's
+    /// timestamp no longer matches the output timeline. Reusing it would
+    /// make consecutive frames look non-contiguous (a gap or overlap) and
+    /// the segment buffer would silently reject all of them. The timeline
+    /// also only advances for frames that were actually queued: a dropped
+    /// frame must not leave a gap the worker would reject forever.
+    next_start: Option<Duration>,
     metrics: Arc<Metrics>,
     level: Arc<Level>,
     dropped: Arc<AtomicU64>,
@@ -229,9 +238,19 @@ impl AudioFrameSink for CaptureSink {
             self.resampler = LinearResampler::new(frame.sample_rate(), SampleRate::STT_INPUT);
             self.resampler.process(frame.samples())
         };
-        let frame = AudioFrame::new(samples, SampleRate::STT_INPUT, frame.start());
+        if samples.is_empty() {
+            return;
+        }
+        // Anchor the timeline at zero: the VAD segmenter counts positions
+        // from the first frame it sees, while capture frames carry an
+        // absolute (system uptime) timestamp. Mixing the two makes the
+        // segment buffer reject every frame and slice empty finals.
+        let start = *self.next_start.get_or_insert(Duration::ZERO);
+        let duration =
+            Duration::from_secs_f64(samples.len() as f64 / f64::from(SampleRate::STT_INPUT.hz()));
+        let frame = AudioFrame::new(samples, SampleRate::STT_INPUT, start);
         match self.sender.try_send(frame) {
-            Ok(()) => {}
+            Ok(()) => self.next_start = Some(start + duration),
             Err(mpsc::TrySendError::Full(_)) | Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
@@ -797,6 +816,7 @@ impl Runtime {
         let sink = Box::new(CaptureSink {
             sender,
             resampler: LinearResampler::new(SampleRate::new(48_000), SampleRate::STT_INPUT),
+            next_start: None,
             metrics: Arc::clone(&self.metrics),
             level: Arc::clone(&self.level),
             dropped,

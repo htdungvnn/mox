@@ -123,6 +123,19 @@ impl SegmentBuffer {
         self.dropped
     }
 
+    /// Discard everything before `cut`, e.g. audio already consumed by a
+    /// finalized run.
+    pub fn trim_before(&mut self, cut: Duration) {
+        let hz = f64::from(self.sample_rate.hz());
+        let index = (((cut.saturating_sub(self.start)).as_secs_f64() * hz).round() as usize)
+            .min(self.samples.len());
+        if index == 0 {
+            return;
+        }
+        self.samples.drain(..index);
+        self.start += Duration::from_secs_f64(index as f64 / hz);
+    }
+
     /// Append a frame. Frames that do not continue the retained timeline are
     /// rejected; when over capacity the oldest samples are discarded.
     pub fn push(&mut self, frame: &AudioFrame) -> bool {
@@ -246,7 +259,10 @@ impl SpeechStream {
         let segment_id = self.active.take()?;
         self.stats.finals += 1;
         let audio = self.buffer.slice(run.start, run.end);
-        self.buffer.clear();
+        // Keep the tail as pre-roll for the next run: clearing everything
+        // would cut the opening audio of speech that starts right after.
+        let pad = self.config.vad.speech_pad;
+        self.buffer.trim_before(run.end.saturating_sub(pad));
         if audio.is_empty() {
             return None;
         }
