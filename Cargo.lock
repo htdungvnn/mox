@@ -2771,6 +2771,7 @@ dependencies = [
 name = "mox-app"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "mox-core",

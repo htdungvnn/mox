@@ -1,0 +1,5 @@
+// Windows resource script for the mox executable.
+//
+// Paths are resolved relative to this file. Compiled by build.rs on Windows.
+
+1 ICON "../../assets/icons/windows/AppIcon.ico"
