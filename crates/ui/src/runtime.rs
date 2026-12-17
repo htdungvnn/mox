@@ -28,12 +28,18 @@ use std::{
 };
 
 use mox_core::{
+    audio::AudioDeviceInfo,
+    config::AppConfig,
+    history::FinalTranscriptEntry,
     ids::{Revision, SegmentId, SessionId},
+    metrics::PipelineLatency,
     pipeline::{SpeechStream, SpeechUpdate, StreamConfig, SubtitleAssembler},
     session::{BrowserConnectionStatus, EngineStatus, TranslationSession},
+    settings::SettingsStore,
     speech::SpeechSegmentKind,
-    AudioFrame, AudioFrameSink, AudioSource, Language, SampleRate, SttError, SubtitleEvent,
-    VadFrame,
+    translation::TranslationPurpose,
+    AudioFrame, AudioFrameSink, AudioSource, HistoryStore, Language, SampleRate, SttError,
+    SubtitleEvent, SubtitleTiming, VadFrame,
 };
 use mox_local_bridge::{BridgeConfig, BridgePublisher, BridgeServer, BridgeStatus, PairingSecret};
 use mox_platform_macos::{
@@ -41,6 +47,7 @@ use mox_platform_macos::{
     LinearResampler,
 };
 use mox_stt::{SileroVad, WhisperEngine};
+use mox_translator::{ServiceConfig, ServiceStats, SubtitleService};
 
 /// Capacity of the capture -> speech worker queue, in 16 kHz frames.
 const SPEECH_QUEUE_CAPACITY: usize = 64;
@@ -114,6 +121,9 @@ pub struct RuntimeSnapshot {
     pub vad_active: bool,
     pub stt_model: Option<String>,
     pub stt_model_loaded: bool,
+    /// Translation model file stem, when one is installed.
+    pub translation_model: Option<String>,
+    pub translation_model_loaded: bool,
 }
 
 /// Errors from runtime control operations.
@@ -127,8 +137,12 @@ pub enum RuntimeError {
     Capture(String),
     #[error("speech recognition failed: {0}")]
     Stt(String),
+    #[error("translation failed: {0}")]
+    Translation(String),
     #[error("no session is active")]
     NoSession,
+    #[error("settings could not be saved: {0}")]
+    Settings(String),
 }
 
 /// Shared state written by the speech worker and read by the UI.
@@ -139,6 +153,33 @@ struct Metrics {
     partials: AtomicU64,
     finals: AtomicU64,
     segments: AtomicU64,
+}
+
+/// Mutex-guarded latency trackers (a Mutex, not atomics, because percentiles
+/// need the full sample window).
+#[derive(Debug, Default)]
+struct Latencies {
+    pipeline: PipelineLatency,
+}
+
+/// Timeline of one speech segment, filled in as it moves through the worker.
+#[derive(Debug, Clone, Copy, Default)]
+struct StageTiming {
+    capture: Duration,
+    vad: Duration,
+    stt: Duration,
+}
+
+impl StageTiming {
+    /// Session-relative milliseconds for the wire format.
+    fn millis(&self) -> SubtitleTiming {
+        SubtitleTiming {
+            capture_ms: self.capture.as_millis() as u64,
+            vad_ms: self.vad.as_millis() as u64,
+            stt_ms: self.stt.as_millis() as u64,
+            ..SubtitleTiming::default()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -207,6 +248,15 @@ impl SttStatus {
 struct CaptureSink {
     sender: mpsc::SyncSender<AudioFrame>,
     resampler: LinearResampler,
+    /// Start of the next resampled frame on the delivered 16 kHz timeline.
+    ///
+    /// Resampling changes the sample count per chunk, so the input frame's
+    /// timestamp no longer matches the output timeline. Reusing it would
+    /// make consecutive frames look non-contiguous (a gap or overlap) and
+    /// the segment buffer would silently reject all of them. The timeline
+    /// also only advances for frames that were actually queued: a dropped
+    /// frame must not leave a gap the worker would reject forever.
+    next_start: Option<Duration>,
     metrics: Arc<Metrics>,
     level: Arc<Level>,
     dropped: Arc<AtomicU64>,
@@ -222,9 +272,19 @@ impl AudioFrameSink for CaptureSink {
             self.resampler = LinearResampler::new(frame.sample_rate(), SampleRate::STT_INPUT);
             self.resampler.process(frame.samples())
         };
-        let frame = AudioFrame::new(samples, SampleRate::STT_INPUT, frame.start());
+        if samples.is_empty() {
+            return;
+        }
+        // Anchor the timeline at zero: the VAD segmenter counts positions
+        // from the first frame it sees, while capture frames carry an
+        // absolute (system uptime) timestamp. Mixing the two makes the
+        // segment buffer reject every frame and slice empty finals.
+        let start = *self.next_start.get_or_insert(Duration::ZERO);
+        let duration =
+            Duration::from_secs_f64(samples.len() as f64 / f64::from(SampleRate::STT_INPUT.hz()));
+        let frame = AudioFrame::new(samples, SampleRate::STT_INPUT, start);
         match self.sender.try_send(frame) {
-            Ok(()) => {}
+            Ok(()) => self.next_start = Some(start + duration),
             Err(mpsc::TrySendError::Full(_)) | Err(mpsc::TrySendError::Disconnected(_)) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
@@ -257,18 +317,31 @@ struct WorkerContext {
     vad: SileroVad,
     whisper: WhisperEngine,
     stream: SpeechStream,
+    /// Translation of recognized text; `None` when no Qwen model is installed
+    /// (the worker then passes source text through and reports it).
+    translator: Option<SubtitleService>,
     assembler: SubtitleAssembler,
     publisher: BridgePublisher,
     language: Option<Language>,
     status: Arc<SttStatus>,
     metrics: Arc<Metrics>,
     last_subtitle: Arc<std::sync::Mutex<Option<String>>>,
+    translation_stats: Arc<std::sync::Mutex<ServiceStats>>,
+    latencies: Arc<std::sync::Mutex<Latencies>>,
+    history: Option<HistoryStore>,
+    origin: Instant,
+    /// Timeline per open segment, keyed by segment id.
+    stage_timings: std::collections::HashMap<SegmentId, StageTiming>,
 }
 
 impl WorkerContext {
     /// Run one recognizer result into subtitle events.
     fn transcribe(&mut self, update: SpeechUpdate) {
         self.status.set(SttState::Transcribing);
+        // Audio capture and VAD timestamps for this segment (session-relative).
+        let timing = self.stage_timings.entry(update.segment_id).or_default();
+        timing.capture = update.speech_start;
+        timing.vad = self.origin.elapsed();
         let result = match update.kind {
             SpeechSegmentKind::Partial => self.whisper.transcribe_partial(
                 update.segment_id,
@@ -292,38 +365,105 @@ impl WorkerContext {
             self.status.set(SttState::Listening);
             return;
         }
+        if let Some(timing) = self.stage_timings.get_mut(&update.segment_id) {
+            timing.stt = self.origin.elapsed();
+        }
         let language = segment.language.clone();
-        // Translation is Phase 4: the Vietnamese field carries the source
-        // text unchanged, never a fabricated translation.
-        let event = match update.kind {
-            SpeechSegmentKind::Partial => {
-                self.assembler
-                    .instant(&update, language, &segment.text, &segment.text)
-            }
-            SpeechSegmentKind::Final => {
-                self.assembler
-                    .final_(&update, language, &segment.text, &segment.text)
-            }
+        let purpose = match update.kind {
+            SpeechSegmentKind::Partial => TranslationPurpose::Instant,
+            SpeechSegmentKind::Final => TranslationPurpose::Final,
         };
-        if let Some(event) = event {
-            if self.publisher.publish(event.clone()) {
-                self.metrics.subtitles.fetch_add(1, Ordering::Relaxed);
-                match event.stage {
-                    mox_core::SubtitleStage::Instant => {
-                        self.metrics.partials.fetch_add(1, Ordering::Relaxed);
-                    }
-                    mox_core::SubtitleStage::Final => {
-                        self.metrics.finals.fetch_add(1, Ordering::Relaxed);
-                    }
+
+        let Some(translator) = self.translator.as_mut() else {
+            // No translation model: publish the source text unchanged. The
+            // Vietnamese field never claims to be a translation.
+            let event = match update.kind {
+                SpeechSegmentKind::Partial => {
+                    self.assembler
+                        .instant(&update, language, &segment.text, &segment.text)
                 }
-                // Final events supersede provisional text; only keep the
-                // latest for the UI preview.
-                if let Ok(mut slot) = self.last_subtitle.lock() {
-                    *slot = Some(event.original);
+                SpeechSegmentKind::Final => {
+                    self.assembler
+                        .final_(&update, language, &segment.text, &segment.text)
+                }
+            };
+            if let Some(event) = event {
+                self.publish(event);
+            }
+            self.status.set(SttState::Listening);
+            return;
+        };
+
+        // Queue the transcript, then translate everything ready. Final work
+        // is served first by the coordinator, so a pending Final is never
+        // delayed by Instant revisions.
+        translator.submit(
+            update.segment_id,
+            purpose,
+            update.speech_start,
+            update.speech_end,
+            language,
+            segment.text,
+        );
+        let mut published = Vec::new();
+        let mut publisher = |event: SubtitleEvent| {
+            published.push(event);
+            true
+        };
+        translator.drain(&mut publisher);
+        if let Ok(mut stats) = self.translation_stats.lock() {
+            *stats = translator.stats();
+        }
+        for event in published {
+            self.publish(event);
+        }
+        self.status.set(SttState::Listening);
+    }
+
+    fn publish(&mut self, mut event: SubtitleEvent) {
+        // Stamp the processing timeline before delivery. Translation time is
+        // now; bridge delivery happens immediately after.
+        let now = self.origin.elapsed();
+        let base = self
+            .stage_timings
+            .get(&event.segment_id)
+            .copied()
+            .unwrap_or_default();
+        let timing = SubtitleTiming {
+            translation_ms: now.as_millis() as u64,
+            delivered_ms: now.as_millis() as u64,
+            ..base.millis()
+        };
+        SubtitleAssembler::with_timing(&mut event, timing);
+        if let Some(history) = self.history.as_ref() {
+            if let Some(entry) = FinalTranscriptEntry::from_event(&event) {
+                if let Err(error) = history.append(&entry) {
+                    eprintln!("[mox-speech] history append failed: {error}");
                 }
             }
         }
-        self.status.set(SttState::Listening);
+        if event.stage == mox_core::SubtitleStage::Final {
+            self.stage_timings.remove(&event.segment_id);
+        }
+        if let Ok(mut latencies) = self.latencies.lock() {
+            latencies.pipeline.record(event.stage, timing.end_to_end());
+        }
+        if self.publisher.publish(event.clone()) {
+            self.metrics.subtitles.fetch_add(1, Ordering::Relaxed);
+            match event.stage {
+                mox_core::SubtitleStage::Instant => {
+                    self.metrics.partials.fetch_add(1, Ordering::Relaxed);
+                }
+                mox_core::SubtitleStage::Final => {
+                    self.metrics.finals.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            // Final events supersede provisional text; only keep the latest
+            // for the UI preview.
+            if let Ok(mut slot) = self.last_subtitle.lock() {
+                *slot = Some(event.original);
+            }
+        }
     }
 
     /// Worker loop: drain audio, run VAD, transcribe closed segments.
@@ -386,7 +526,19 @@ pub struct Runtime {
     model_root: Option<PathBuf>,
     /// Explicit whisper model path; `None` resolves from the model root.
     stt_model_path: Option<PathBuf>,
+    /// Explicit Qwen GGUF path; `None` resolves from the model root.
+    translation_model_path: Option<PathBuf>,
     recognition_language: Option<Language>,
+    translation_stats: Arc<std::sync::Mutex<ServiceStats>>,
+    latencies: Arc<std::sync::Mutex<Latencies>>,
+    config: AppConfig,
+    settings: Option<SettingsStore>,
+    history: Option<HistoryStore>,
+    /// Input devices seen the last time the list was refreshed.
+    input_devices: Vec<AudioDeviceInfo>,
+    /// Configured input device is not present right now; capture refuses to
+    /// silently fall back to another source.
+    input_device_unavailable: Option<String>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -426,8 +578,70 @@ impl Runtime {
             bridge_port: mox_local_bridge::DEFAULT_PORT,
             model_root: None,
             stt_model_path: None,
+            translation_model_path: None,
             recognition_language: None,
+            translation_stats: Arc::new(std::sync::Mutex::new(ServiceStats::default())),
+            latencies: Arc::new(std::sync::Mutex::new(Latencies::default())),
+            config: AppConfig::default(),
+            settings: None,
+            history: None,
+            input_devices: Vec::new(),
+            input_device_unavailable: None,
         }
+    }
+
+    /// Apply persisted settings (audio source, languages, model choices) and
+    /// remember the store so later changes can be saved.
+    pub fn with_settings(mut self, store: SettingsStore, config: AppConfig) -> Self {
+        self.apply_config(&config);
+        self.settings = Some(store);
+        self
+    }
+
+    /// Persist finalized transcripts to `store`.
+    pub fn with_history(mut self, store: HistoryStore) -> Self {
+        self.history = Some(store);
+        self
+    }
+
+    /// Current configuration.
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    /// Copy user-facing settings into the runtime's operating state.
+    pub fn apply_config(&mut self, config: &AppConfig) {
+        self.config = config.clone();
+        self.capture_source = config.audio.source;
+        self.recognition_language = config.audio.recognition_language.hint();
+        if config.browser.port != 0 {
+            self.bridge_port = config.browser.port;
+            self.bridge_address = format!("ws://127.0.0.1:{}", config.browser.port);
+        }
+    }
+
+    /// Change one setting and save it when a store is attached.
+    pub fn update_config(
+        &mut self,
+        change: impl FnOnce(&mut AppConfig),
+    ) -> Result<(), RuntimeError> {
+        let mut config = self.config.clone();
+        change(&mut config);
+        self.apply_config(&config);
+        if let Some(store) = &self.settings {
+            store
+                .save(&self.config)
+                .map_err(|error| RuntimeError::Settings(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Latency statistics for the UI (p50/p95 per subtitle stage).
+    pub fn latency(&self) -> PipelineLatency {
+        self.latencies
+            .lock()
+            .map(|latencies| latencies.pipeline.clone())
+            .unwrap_or_default()
     }
 
     /// Override the loopback bridge port (configuration or tests). `0` lets the
@@ -450,10 +664,27 @@ impl Runtime {
         self
     }
 
+    /// Use a specific Qwen GGUF translation model file.
+    pub fn with_translation_model(mut self, path: impl Into<PathBuf>) -> Self {
+        self.translation_model_path = Some(path.into());
+        self
+    }
+
     /// Recognition language hint (`None` = auto-detect).
     pub fn with_recognition_language(mut self, language: Option<Language>) -> Self {
         self.recognition_language = language;
         self
+    }
+
+    /// Choose the model files to load (active selections from the Model
+    /// Manager). `None` keeps the current resolution from the model root.
+    pub fn set_models(&mut self, stt: Option<PathBuf>, translation: Option<PathBuf>) {
+        if stt.is_some() {
+            self.stt_model_path = stt;
+        }
+        if translation.is_some() {
+            self.translation_model_path = translation;
+        }
     }
 
     pub fn model_root(&self) -> Option<&std::path::Path> {
@@ -472,6 +703,27 @@ impl Runtime {
             .flatten()
             .map(|entry| entry.path())
             .find(|path| path.extension().is_some_and(|ext| ext == "bin"))
+    }
+
+    /// Resolve the Qwen model to load: the explicit path, else the first
+    /// `translation/*.gguf` file under the model root.
+    pub fn resolve_translation_model(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.translation_model_path {
+            return Some(path.clone());
+        }
+        let root = self.model_root.as_ref()?;
+        let entries = std::fs::read_dir(root.join("translation")).ok()?;
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "gguf"))
+    }
+
+    /// Translation counters, or `None` when no translation model is loaded.
+    pub fn translation_stats(&self) -> ServiceStats {
+        self.translation_stats
+            .lock()
+            .map_or(ServiceStats::default(), |stats| *stats)
     }
 
     pub fn engine_status(&self) -> EngineStatus {
@@ -514,6 +766,62 @@ impl Runtime {
 
     pub fn capture_availability(&self) -> BackendAvailability {
         mox_platform_macos::availability(self.capture_source)
+    }
+
+    /// Refresh the microphone list from CoreAudio and reconcile it with the
+    /// configured selection.
+    ///
+    /// Never switches to another device silently: an explicitly selected
+    /// device that disappeared is remembered as unavailable and reported,
+    /// so capture refuses to start instead of using an unintended source.
+    pub fn refresh_input_devices(&mut self) {
+        self.input_devices = backend_for(AudioSource::Microphone)
+            .devices()
+            .unwrap_or_default();
+        let selected = self.config.audio.input_device.as_deref();
+        self.input_device_unavailable = match selected {
+            Some(id) if !self.input_devices.iter().any(|device| device.id == id) => {
+                Some(id.to_owned())
+            }
+            _ => None,
+        };
+    }
+
+    /// Input devices from the last refresh (see [`Self::refresh_input_devices`]).
+    pub fn input_devices(&self) -> &[AudioDeviceInfo] {
+        &self.input_devices
+    }
+
+    /// Configured input device id, if the user picked one.
+    pub fn selected_input_device(&self) -> Option<&str> {
+        self.config.audio.input_device.as_deref()
+    }
+
+    /// Configured device that is no longer connected, if any.
+    pub fn unavailable_input_device(&self) -> Option<&str> {
+        self.input_device_unavailable.as_deref()
+    }
+
+    /// Display name for the configured device, marking a disconnected one.
+    pub fn selected_input_device_label(&self) -> Option<String> {
+        let selected = self.selected_input_device()?;
+        let name = self
+            .input_devices
+            .iter()
+            .find(|device| device.id == selected)
+            .map(|device| device.name.clone());
+        Some(match name {
+            Some(name) => name,
+            None => format!("{selected} (disconnected)"),
+        })
+    }
+
+    /// Pick the microphone by device id (`None` = follow the system default)
+    /// and persist the choice.
+    pub fn select_input_device(&mut self, device: Option<String>) -> Result<(), RuntimeError> {
+        self.update_config(|config| config.audio.input_device = device)?;
+        self.refresh_input_devices();
+        Ok(())
     }
 
     pub fn audio_level(&self) -> f32 {
@@ -567,6 +875,7 @@ impl Runtime {
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let model = self.resolve_stt_model();
+        let translation = self.resolve_translation_model();
         RuntimeSnapshot {
             engine: self.engine_status(),
             browser: self.browser_status(),
@@ -586,6 +895,11 @@ impl Runtime {
                 .and_then(|path| path.file_stem())
                 .map(|stem| stem.to_string_lossy().into_owned()),
             stt_model_loaded: model.is_some_and(|path| path.is_file()),
+            translation_model: translation
+                .as_ref()
+                .and_then(|path| path.file_stem())
+                .map(|stem| stem.to_string_lossy().into_owned()),
+            translation_model_loaded: translation.is_some_and(|path| path.is_file()),
         }
     }
 
@@ -660,6 +974,25 @@ impl Runtime {
             .map_err(|error| RuntimeError::Stt(error.to_string()))?;
         let vad = SileroVad::new().map_err(|error| RuntimeError::Stt(error.to_string()))?;
 
+        // Translation is optional: without a Qwen GGUF the pipeline still
+        // runs and publishes source text, and the snapshot reports the
+        // missing model instead of pretending to translate.
+        let translator = match self.resolve_translation_model() {
+            Some(path) => {
+                let mut service = SubtitleService::new(
+                    mox_translator::QwenEngine::new(),
+                    session_id.clone(),
+                    ServiceConfig::default(),
+                );
+                service
+                    .engine_mut()
+                    .load_model(&path)
+                    .map_err(|error| RuntimeError::Translation(error.to_string()))?;
+                Some(service)
+            }
+            None => None,
+        };
+
         let (sender, receiver) = mpsc::sync_channel(SPEECH_QUEUE_CAPACITY);
         let stop = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
@@ -668,12 +1001,18 @@ impl Runtime {
             vad,
             whisper,
             stream: SpeechStream::new(StreamConfig::default()),
+            translator,
             assembler: SubtitleAssembler::new(session_id),
             publisher,
             language: self.recognition_language.clone(),
             status: Arc::clone(&self.stt_status),
             metrics: Arc::clone(&self.metrics),
             last_subtitle: Arc::clone(&self.last_subtitle),
+            translation_stats: Arc::clone(&self.translation_stats),
+            latencies: Arc::clone(&self.latencies),
+            history: self.history.clone(),
+            origin: self.origin,
+            stage_timings: std::collections::HashMap::new(),
         };
         let worker_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
@@ -690,12 +1029,32 @@ impl Runtime {
         let sink = Box::new(CaptureSink {
             sender,
             resampler: LinearResampler::new(SampleRate::new(48_000), SampleRate::STT_INPUT),
+            next_start: None,
             metrics: Arc::clone(&self.metrics),
             level: Arc::clone(&self.level),
             dropped,
         });
         let backend = backend_for(self.capture_source);
-        match start_capture(backend, self.capture_source, None, sink) {
+        // Honor the saved device; refuse instead of silently capturing from a
+        // different microphone when it is no longer connected.
+        let device = self.config.audio.input_device.clone();
+        if let Some(id) = device.as_deref() {
+            if self.capture_source == AudioSource::Microphone
+                && !self.input_devices.iter().any(|info| info.id == id)
+            {
+                // The list may simply be stale (device just plugged in).
+                self.refresh_input_devices();
+            }
+            if self.capture_source == AudioSource::Microphone
+                && !self.input_devices.iter().any(|info| info.id == id)
+            {
+                self.input_device_unavailable = Some(id.to_owned());
+                let message = format!("selected input device {id} is not connected");
+                self.last_error = Some(message.clone());
+                return Err(RuntimeError::Capture(message));
+            }
+        }
+        match start_capture(backend, self.capture_source, device.as_deref(), sink) {
             Ok(active) => {
                 self.active_capture = Some(active);
                 Ok(())
@@ -825,8 +1184,12 @@ impl Runtime {
     }
 
     fn new_session_id() -> SessionId {
+        // Milliseconds alone collide when sessions restart quickly, so a
+        // process-wide counter keeps ids unique (history is keyed by id).
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
         SessionId::new(format!(
-            "session-{}",
+            "session-{}-{sequence}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())

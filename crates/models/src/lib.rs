@@ -1,14 +1,18 @@
-//! Model manifests, on-disk discovery, and storage management.
+//! Model manifests, on-disk discovery, storage management, and downloads.
 //!
-//! Phase 1 provides discovery of already-installed model files and the
-//! manifest type. Network downloads are intentionally not implemented yet.
+//! [`store::ModelStore`] is the product-facing repository: it discovers
+//! installed files, tracks the active model per role, verifies catalog
+//! checksums, and deletes models. [`download`] fetches catalog entries
+//! resumably with progress and cancellation. [`LocalModelRepository`] is the
+//! minimal discovery-only repository kept for engine-facing callers.
 
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+pub mod catalog;
+pub mod download;
+pub mod store;
+
+use std::{collections::BTreeMap, path::PathBuf};
 
 use mox_core::{
     ids::ModelId,
@@ -147,13 +151,7 @@ pub fn default_model_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("MOX_MODEL_DIR") {
         return PathBuf::from(dir);
     }
-    home_dir()
-        .map(|home| home.join("Library/Application Support/mox/models"))
-        .unwrap_or_else(|| Path::new("models").to_path_buf())
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    mox_core::default_model_dir()
 }
 
 #[cfg(test)]

@@ -201,8 +201,11 @@ pub fn default_input_device() -> Option<u32> {
 pub fn input_devices() -> Vec<mox_core::audio::AudioDeviceInfo> {
     let mut ids = raw_device_ids();
     let default = default_input_device();
-    if ids.is_empty() {
-        if let Some(default) = default {
+    // The default device is always offered, even when the system hides it
+    // from the device list, so `is_default` stays accurate and the UI can
+    // never show a list with no default marked.
+    if let Some(default) = default {
+        if !ids.contains(&default) {
             ids.push(default);
         }
     }

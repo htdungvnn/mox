@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// One finalized subtitle record.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FinalTranscriptEntry {
     pub session_id: SessionId,
     pub segment_id: SegmentId,

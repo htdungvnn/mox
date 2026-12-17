@@ -21,7 +21,7 @@ use crate::{
     ids::{Revision, SegmentId, SessionId},
     language::Language,
     speech::SpeechSegmentKind,
-    subtitle::{SegmentTracker, SubtitleEvent},
+    subtitle::{SegmentTracker, SubtitleEvent, SubtitleTiming},
     vad::{SpeechRun, SpeechSegmenter, VadConfig, VadFrame},
 };
 
@@ -121,6 +121,19 @@ impl SegmentBuffer {
 
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// Discard everything before `cut`, e.g. audio already consumed by a
+    /// finalized run.
+    pub fn trim_before(&mut self, cut: Duration) {
+        let hz = f64::from(self.sample_rate.hz());
+        let index = (((cut.saturating_sub(self.start)).as_secs_f64() * hz).round() as usize)
+            .min(self.samples.len());
+        if index == 0 {
+            return;
+        }
+        self.samples.drain(..index);
+        self.start += Duration::from_secs_f64(index as f64 / hz);
     }
 
     /// Append a frame. Frames that do not continue the retained timeline are
@@ -246,7 +259,10 @@ impl SpeechStream {
         let segment_id = self.active.take()?;
         self.stats.finals += 1;
         let audio = self.buffer.slice(run.start, run.end);
-        self.buffer.clear();
+        // Keep the tail as pre-roll for the next run: clearing everything
+        // would cut the opening audio of speech that starts right after.
+        let pad = self.config.vad.speech_pad;
+        self.buffer.trim_before(run.end.saturating_sub(pad));
         if audio.is_empty() {
             return None;
         }
@@ -355,13 +371,36 @@ impl SubtitleAssembler {
         if update.kind != SpeechSegmentKind::Partial {
             return None;
         }
-        let revision = self.next_revision(update.segment_id);
-        let event = SubtitleEvent::instant(
-            self.session_id.clone(),
+        self.instant_text(
             update.segment_id,
-            revision,
             update.speech_start,
             update.speech_end,
+            language,
+            original,
+            translated,
+        )
+    }
+
+    /// Build a provisional event from already-recognized text.
+    ///
+    /// This is the form the translation service uses: it never needs the
+    /// audio again once the transcript exists.
+    pub fn instant_text(
+        &mut self,
+        segment_id: SegmentId,
+        start: Duration,
+        end: Duration,
+        language: Option<Language>,
+        original: &str,
+        translated: &str,
+    ) -> Option<SubtitleEvent> {
+        let revision = self.next_revision(segment_id);
+        let event = SubtitleEvent::instant(
+            self.session_id.clone(),
+            segment_id,
+            revision,
+            start,
+            end,
             language,
             original,
             translated,
@@ -380,19 +419,39 @@ impl SubtitleAssembler {
         if update.kind != SpeechSegmentKind::Final {
             return None;
         }
-        let revision = self.next_revision(update.segment_id);
-        let event = SubtitleEvent::final_(
-            self.session_id.clone(),
+        self.final_text(
             update.segment_id,
-            revision,
             update.speech_start,
             update.speech_end,
             language,
             original,
             translated,
+        )
+    }
+
+    /// Build the final event from already-recognized text.
+    pub fn final_text(
+        &mut self,
+        segment_id: SegmentId,
+        start: Duration,
+        end: Duration,
+        language: Option<Language>,
+        original: &str,
+        translated: &str,
+    ) -> Option<SubtitleEvent> {
+        let revision = self.next_revision(segment_id);
+        let event = SubtitleEvent::final_(
+            self.session_id.clone(),
+            segment_id,
+            revision,
+            start,
+            end,
+            language,
+            original,
+            translated,
         );
         if self.tracker.apply(&event).is_accepted() {
-            self.finals.push((update.segment_id, original.to_owned()));
+            self.finals.push((segment_id, original.to_owned()));
             Some(event)
         } else {
             None
@@ -402,6 +461,11 @@ impl SubtitleAssembler {
     /// True once the segment has a final event.
     pub fn is_finalized(&self, segment_id: SegmentId) -> bool {
         self.tracker.is_finalized(segment_id)
+    }
+
+    /// Attach a processing timeline just before the event is delivered.
+    pub fn with_timing(event: &mut SubtitleEvent, timing: SubtitleTiming) {
+        event.timing = Some(timing);
     }
 }
 

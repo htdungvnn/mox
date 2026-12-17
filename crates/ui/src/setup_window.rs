@@ -2,8 +2,9 @@
 
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, IntoElement, Render, Stateful, Window};
 use mox_core::{
+    models::ModelRole,
     session::{BrowserConnectionStatus, EngineStatus},
-    AudioSource, RecognitionLanguage,
+    AudioSource, HistoryStore, RecognitionLanguage,
 };
 
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
         activity_meter, card, danger_button, divider, footer_action, mono, primary_button,
         secondary_button, section_label, status_pill, surface, tag,
     },
+    models::{JobState, ModelManager},
     runtime::{Runtime, SttState},
     tokens,
 };
@@ -22,12 +24,14 @@ pub enum Overlay {
     ModelManager,
     Settings,
     History,
+    FirstRun,
 }
 
 /// Presentation state consumed by the Setup & Control window.
 #[derive(Debug, Clone)]
 pub struct SetupWindowModel {
     pub audio_source: AudioSource,
+    /// Label of the configured input device (disconnected ones are marked).
     pub input_device: Option<String>,
     pub recognition_language: RecognitionLanguage,
     pub stt_model: Option<String>,
@@ -49,6 +53,17 @@ pub struct SetupWindowModel {
     pub vad_active: bool,
     /// Whether a whisper model file is installed.
     pub stt_model_loaded: bool,
+    /// Whether a Qwen GGUF is installed.
+    pub translation_model_loaded: bool,
+    /// p50/p95 end-to-end latency for Instant and Final subtitles.
+    pub instant_latency: String,
+    pub final_latency: String,
+    /// Number of persisted sessions in transcript history.
+    pub history_sessions: usize,
+    /// Model Manager storage summary, e.g. `Storage: 1.6 GB installed`.
+    pub storage_label: String,
+    /// Set while a download or model load is in progress.
+    pub busy: Option<String>,
 }
 
 impl Default for SetupWindowModel {
@@ -71,6 +86,12 @@ impl Default for SetupWindowModel {
             stt: SttState::Idle,
             vad_active: false,
             stt_model_loaded: false,
+            translation_model_loaded: false,
+            instant_latency: "no samples yet".to_owned(),
+            final_latency: "no samples yet".to_owned(),
+            history_sessions: 0,
+            storage_label: "Storage: 0 B installed".to_owned(),
+            busy: None,
         }
     }
 }
@@ -80,14 +101,29 @@ pub struct SetupWindow {
     model: SetupWindowModel,
     runtime: Runtime,
     overlay: Overlay,
+    models: ModelManager,
+    history: HistoryStore,
+    /// Microphone list shown in the device picker.
+    input_devices: Vec<mox_core::audio::AudioDeviceInfo>,
+    /// Whether first-run onboarding was dismissed.
+    first_run_done: bool,
+    /// True while a repaint timer is scheduled (downloads, pairing, speech).
+    ticking: bool,
 }
 
 impl SetupWindow {
     pub fn new(model: SetupWindowModel) -> Self {
+        let models = ModelManager::discover(mox_core::default_model_dir());
+        let history = HistoryStore::new(mox_core::default_history_dir());
         Self {
             model,
             runtime: Runtime::new(),
             overlay: Overlay::None,
+            models,
+            history,
+            input_devices: Vec::new(),
+            first_run_done: false,
+            ticking: false,
         }
     }
 
@@ -99,23 +135,69 @@ impl SetupWindow {
     /// Replace the runtime (used by the app binary and tests).
     pub fn with_runtime(mut self, runtime: Runtime) -> Self {
         self.runtime = runtime;
+        // Populate the device picker with the current CoreAudio list so a
+        // saved device is recognized (or reported missing) from first paint.
+        self.runtime.refresh_input_devices();
+        self.input_devices = self.runtime.input_devices().to_vec();
+        self.model.input_device = self.runtime.selected_input_device_label();
+        self
+    }
+
+    /// Use an explicit Model Manager root (tests, portable installs).
+    pub fn with_model_manager(mut self, models: ModelManager) -> Self {
+        self.models = models;
+        self
+    }
+
+    /// Use an explicit history store (tests, portable installs).
+    pub fn with_history_store(mut self, history: HistoryStore) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Skip first-run onboarding (the user has completed it before).
+    pub fn with_first_run_done(mut self, done: bool) -> Self {
+        self.first_run_done = done;
         self
     }
 
     /// Sync presentation state from the runtime's current snapshot.
     fn sync_from_runtime(&mut self) {
         let snapshot = self.runtime.snapshot();
+        self.input_devices = self.runtime.input_devices().to_vec();
+        self.model.input_device = self.runtime.selected_input_device_label();
         self.model.engine = snapshot.engine;
         self.model.browser = snapshot.browser;
         self.model.audio_level = snapshot.audio_level;
         self.model.pairing_code = snapshot.pairing_code;
         self.model.bridge_address = snapshot.bridge_address;
         self.model.audio_source = snapshot.capture_source;
-        self.model.error = snapshot.last_error;
+        // Keep an error raised by a UI action visible until the next start.
+        if snapshot.last_error.is_some() {
+            self.model.error = snapshot.last_error;
+        }
         self.model.stt = snapshot.stt;
         self.model.vad_active = snapshot.vad_active;
+        self.model.stt_model = snapshot.stt_model;
         self.model.stt_model_loaded = snapshot.stt_model_loaded;
+        self.model.translation_model = snapshot.translation_model;
+        self.model.translation_model_loaded = snapshot.translation_model_loaded;
         self.model.history_len = snapshot.metrics.finals as usize;
+        let latency = self.runtime.latency();
+        self.model.instant_latency = latency.instant.summary().label();
+        self.model.final_latency = latency.final_.summary().label();
+        if let Ok(sessions) = self.history.sessions() {
+            self.model.history_sessions = sessions.len();
+            self.model.history_len = self
+                .model
+                .history_len
+                .max(sessions.iter().map(|s| s.entries).sum());
+        }
+        self.model.storage_label = format!(
+            "Storage: {} installed · {} history",
+            mox_core::format_size(self.models.installed_bytes()),
+            mox_core::format_size(self.history.total_bytes().unwrap_or(0)),
+        );
     }
 
     pub fn model(&self) -> &SetupWindowModel {
@@ -130,17 +212,27 @@ impl SetupWindow {
         if self.runtime.engine_status().is_active() {
             return;
         }
+        self.model.error = None;
+        self.model.busy = Some("Loading models…".to_owned());
+        // Prefer the models chosen in the Model Manager; the runtime also
+        // falls back to scanning the model root.
+        self.runtime.set_models(
+            self.models.active_path(ModelRole::SpeechRecognition),
+            self.models.active_path(ModelRole::Translation),
+        );
         // Start the session and bridge, then the STT worker and real audio
         // capture. Errors (missing model, permissions, unsupported host) are
         // reported verbatim and never hidden.
         if let Err(error) = self.runtime.start() {
             self.model.error = Some(error.to_string());
+            self.model.busy = None;
             self.sync_from_runtime();
             return;
         }
         if let Err(error) = self.runtime.start_capture() {
             self.model.error = Some(error.to_string());
         }
+        self.model.busy = None;
         self.sync_from_runtime();
     }
 
@@ -168,7 +260,41 @@ impl SetupWindow {
         )
     }
 
-    fn header(&self) -> Div {
+    /// True when something is changing in the background and the view should
+    /// repaint soon: a running download, a pairing handshake, or live speech.
+    fn needs_tick(&self) -> bool {
+        let downloading = self.models.rows().iter().any(|row| {
+            row.job
+                .as_ref()
+                .is_some_and(|job| matches!(job, JobState::Downloading(_) | JobState::Verifying))
+        });
+        let pairing = matches!(
+            self.model.browser,
+            BrowserConnectionStatus::Pairing | BrowserConnectionStatus::Reconnecting
+        );
+        let speaking = matches!(self.model.stt, SttState::Speech | SttState::Transcribing);
+        downloading || pairing || speaking
+    }
+
+    /// Schedule one repaint after `delay`, at most one timer at a time.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.ticking {
+            return;
+        }
+        self.ticking = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.ticking = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> Div {
         let backend_ready = !matches!(
             self.model.engine,
             EngineStatus::Failed | EngineStatus::Stopping
@@ -255,6 +381,7 @@ impl SetupWindow {
                     ))
                     .child(
                         div()
+                            .id("mox-header-settings")
                             .flex()
                             .items_center()
                             .justify_center()
@@ -267,6 +394,10 @@ impl SetupWindow {
                             .text_color(surface(tokens::TEXT_MUTED))
                             .cursor_pointer()
                             .hover(|style| style.text_color(surface(tokens::TEXT_PRIMARY)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlay = Overlay::Settings;
+                                cx.notify();
+                            }))
                             .child("⚙"),
                     ),
             )
@@ -305,6 +436,13 @@ impl SetupWindow {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     this.model.audio_source = source;
+                    // Persist the choice; a capture error is reported, not hidden.
+                    if let Err(error) = this
+                        .runtime
+                        .update_config(|config| config.audio.source = source)
+                    {
+                        this.model.error = Some(error.to_string());
+                    }
                     cx.notify();
                 }))
                 .child(source.label())
@@ -349,13 +487,36 @@ impl SetupWindow {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(mono(
-                        self.model
-                            .input_device
-                            .clone()
-                            .unwrap_or_else(|| "Default input device".to_owned()),
-                        tokens::TEXT_MUTED,
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(mono(
+                                self.runtime
+                                    .selected_input_device_label()
+                                    .unwrap_or_else(|| "Default input device".to_owned()),
+                                if self.runtime.unavailable_input_device().is_some() {
+                                    tokens::ERROR_RED
+                                } else {
+                                    tokens::TEXT_MUTED
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .id("mox-input-device-picker")
+                                    .text_size(px(13.0))
+                                    .text_color(surface(tokens::TEXT_MUTED))
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(surface(tokens::TEXT_PRIMARY)))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.runtime.refresh_input_devices();
+                                        this.sync_from_runtime();
+                                        cx.notify();
+                                    }))
+                                    .child("⟳"),
+                            ),
+                    )
                     .child(tag(
                         self.model.stt.label(),
                         if self.model.vad_active {
@@ -376,12 +537,12 @@ impl SetupWindow {
         &self,
         label: &'static str,
         model: &Option<String>,
+        installed: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (name, installed) = match model {
-            Some(name) => (name.clone(), true),
-            None => ("No model selected".to_owned(), false),
-        };
+        let name = model
+            .clone()
+            .unwrap_or_else(|| "No model selected".to_owned());
         div()
             .id("mox-model-row")
             .flex()
@@ -456,11 +617,18 @@ impl SetupWindow {
     }
 
     fn models_card(&self, cx: &mut Context<Self>) -> Div {
-        let stt_model = if self.model.stt_model_loaded {
-            self.model.stt_model.clone()
-        } else {
-            None
-        };
+        let stt_model = self.model.stt_model.clone().or_else(|| {
+            self.models
+                .store()
+                .active(ModelRole::SpeechRecognition)
+                .map(|m| m.descriptor.display_name.clone())
+        });
+        let translation_model = self.model.translation_model.clone().or_else(|| {
+            self.models
+                .store()
+                .active(ModelRole::Translation)
+                .map(|m| m.descriptor.display_name.clone())
+        });
         div()
             .flex()
             .flex_col()
@@ -469,9 +637,26 @@ impl SetupWindow {
             .border_1()
             .border_color(surface(tokens::BORDER))
             .overflow_hidden()
-            .child(self.model_row("Speech Recognition", &stt_model, cx))
+            .child(
+                self.model_row(
+                    "Speech Recognition",
+                    &stt_model,
+                    self.model.stt_model_loaded
+                        || self
+                            .models
+                            .active_path(ModelRole::SpeechRecognition)
+                            .is_some(),
+                    cx,
+                ),
+            )
             .child(divider())
-            .child(self.model_row("Translation", &self.model.translation_model, cx))
+            .child(self.model_row(
+                "Translation",
+                &translation_model,
+                self.model.translation_model_loaded
+                    || self.models.active_path(ModelRole::Translation).is_some(),
+                cx,
+            ))
     }
 
     fn toggle_card(
@@ -713,8 +898,32 @@ impl SetupWindow {
                                 cx.notify();
                             })),
                     )
-                    .child(footer_action("Export SRT"))
-                    .child(footer_action("Export TXT")),
+                    .child(
+                        footer_action("Export SRT").on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(latest) = this
+                                .history
+                                .sessions()
+                                .ok()
+                                .and_then(|s| s.into_iter().next())
+                            {
+                                this.export_session(&latest.session_id, ExportFormat::Srt);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        footer_action("Export TXT").on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(latest) = this
+                                .history
+                                .sessions()
+                                .ok()
+                                .and_then(|s| s.into_iter().next())
+                            {
+                                this.export_session(&latest.session_id, ExportFormat::Txt);
+                            }
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
                 footer_action("Settings").on_click(cx.listener(|this, _, _window, cx| {
@@ -783,69 +992,7 @@ impl SetupWindow {
     fn modal(&self, cx: &mut Context<Self>) -> Option<Div> {
         match self.overlay {
             Overlay::None => None,
-            Overlay::ModelManager => {
-                let row = |name: &'static str, role: &'static str| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(surface(tokens::BORDER))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .font_family(tokens::FONT_MONO)
-                                        .text_size(px(12.0))
-                                        .text_color(surface(tokens::TEXT_PRIMARY))
-                                        .child(name),
-                                )
-                                .child(mono(role, tokens::TEXT_MUTED)),
-                        )
-                        .child(tag(
-                            "Not installed",
-                            tokens::WARNING_AMBER_TINT,
-                            tokens::ON_WARNING_AMBER_TINT,
-                        ))
-                };
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(mono(
-                        format!("Storage: {}", self.model.bridge_address),
-                        tokens::TEXT_MUTED,
-                    ))
-                    .child(section_label("Speech Recognition (Whisper)"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(surface(tokens::BORDER))
-                            .child(row("Whisper Small", "STT"))
-                            .child(row("Whisper Base", "STT"))
-                            .child(row("Whisper Tiny", "STT")),
-                    )
-                    .child(section_label("Translation (Qwen / Local)"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(surface(tokens::BORDER))
-                            .child(row("Qwen2.5-1.5B", "Translation"))
-                            .child(row("Qwen2.5-3B", "Translation")),
-                    );
-                Some(self.overlay_panel("Model Manager", body, cx))
-            }
+            Overlay::ModelManager => Some(self.model_manager_modal(cx)),
             Overlay::Settings => {
                 let setting = |label: &'static str, value: String| {
                     div()
@@ -866,10 +1013,67 @@ impl SetupWindow {
                         )
                         .child(mono(value, tokens::TEXT_MUTED))
                 };
+                let device_option =
+                    |id: Option<String>, label: String, selected: bool, cx: &mut Context<Self>| {
+                        div()
+                            .id(format!("mox-device-{}", id.as_deref().unwrap_or("default")))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_2()
+                            .rounded_sm()
+                            .bg(surface(if selected {
+                                tokens::CARD_HOVER
+                            } else {
+                                tokens::BG
+                            }))
+                            .border_1()
+                            .border_color(surface(if selected {
+                                tokens::ACCENT_BLUE
+                            } else {
+                                tokens::BORDER
+                            }))
+                            .cursor_pointer()
+                            .text_size(px(13.0))
+                            .text_color(surface(tokens::TEXT_PRIMARY))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if let Err(error) = this.runtime.select_input_device(id.clone()) {
+                                    this.model.error = Some(error.to_string());
+                                }
+                                this.sync_from_runtime();
+                                cx.notify();
+                            }))
+                            .child(label)
+                            .child(if selected {
+                                mono("selected", tokens::ACCENT_BLUE)
+                            } else {
+                                mono("", tokens::TEXT_MUTED)
+                            })
+                    };
+                let selected_device = self.runtime.selected_input_device().map(str::to_owned);
+                let mut devices = div().flex().flex_col().gap_1();
+                devices = devices.child(device_option(
+                    None,
+                    "System default input".to_owned(),
+                    selected_device.is_none(),
+                    cx,
+                ));
+                for device in &self.input_devices {
+                    let marker = if device.is_default { " · default" } else { "" };
+                    devices = devices.child(device_option(
+                        Some(device.id.clone()),
+                        format!("{}{marker}", device.name),
+                        selected_device.as_deref() == Some(device.id.as_str()),
+                        cx,
+                    ));
+                }
                 let body = div()
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .child(section_label("Input Device"))
+                    .child(devices)
                     .child(setting("Audio Preferences", "16 kHz · VAD 0.50".to_owned()))
                     .child(setting(
                         "Recognition Language",
@@ -896,24 +1100,362 @@ impl SetupWindow {
                     ));
                 Some(self.overlay_panel("Settings", body, cx))
             }
-            Overlay::History => {
-                let body = if self.model.history_len == 0 {
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(surface(tokens::TEXT_MUTED))
-                        .child("No finalized transcript entries yet.")
-                } else {
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(surface(tokens::TEXT_MUTED))
-                        .child(format!(
-                            "{} finalized entries available.",
-                            self.model.history_len
-                        ))
-                };
-                Some(self.overlay_panel("Transcript History", body, cx))
-            }
+            Overlay::History => Some(self.history_modal(cx)),
+            Overlay::FirstRun => Some(self.first_run_modal(cx)),
         }
+    }
+
+    /// Model Manager: every catalog model with install state, progress,
+    /// download / cancel / select / delete actions.
+    fn model_manager_modal(&self, cx: &mut Context<Self>) -> Div {
+        let rows = self.models.rows();
+        let mut list = div().flex().flex_col().gap_2();
+        for role in [ModelRole::SpeechRecognition, ModelRole::Translation] {
+            list = list.child(section_label(match role {
+                ModelRole::SpeechRecognition => "Speech Recognition (Whisper)",
+                ModelRole::Translation => "Translation (Qwen / Local)",
+            }));
+            let mut group = div()
+                .flex()
+                .flex_col()
+                .rounded_sm()
+                .border_1()
+                .border_color(surface(tokens::BORDER))
+                .overflow_hidden();
+            for row in rows.iter().filter(|row| row.role == role) {
+                let id = row.id.to_string();
+                let installed = row.is_installed();
+                let job_active = row.job.as_ref().is_some_and(JobState::is_active);
+                let mut action = div().flex().items_center().gap_2();
+                if job_active {
+                    let cancel_id = id.clone();
+                    action = action.child(footer_action("Cancel").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.models.cancel_download(&cancel_id);
+                            cx.notify();
+                        },
+                    )));
+                } else if installed {
+                    if !row.active {
+                        let select_id = row.id.clone();
+                        action = action.child(footer_action("Select").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if let Err(error) = this.models.select(role, select_id.clone()) {
+                                    this.model.error = Some(error.to_string());
+                                }
+                                cx.notify();
+                            },
+                        )));
+                    }
+                    let delete_id = row.id.clone();
+                    action = action.child(footer_action("Delete").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Err(error) = this.models.remove(&delete_id) {
+                                this.model.error = Some(error.to_string());
+                            }
+                            cx.notify();
+                        },
+                    )));
+                } else {
+                    let download_id = id.clone();
+                    action = action.child(footer_action("Download").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.models.start_download(&download_id);
+                            cx.notify();
+                        },
+                    )));
+                }
+                group = group.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(surface(tokens::BORDER))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_family(tokens::FONT_MONO)
+                                        .text_size(px(12.0))
+                                        .text_color(surface(tokens::TEXT_PRIMARY))
+                                        .child(row.display_name.clone()),
+                                )
+                                .child(mono(
+                                    row.status_label(),
+                                    if row.active {
+                                        tokens::ON_ACTIVE_EMERALD_TINT
+                                    } else {
+                                        tokens::TEXT_MUTED
+                                    },
+                                )),
+                        )
+                        .child(action),
+                );
+                if let Some(fraction) = row.progress_fraction() {
+                    group = group.child(
+                        div().h(px(3.0)).w_full().bg(surface(tokens::BG)).child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(fraction.max(0.02)))
+                                .bg(surface(tokens::ACCENT_BLUE)),
+                        ),
+                    );
+                }
+            }
+            list = list.child(group);
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(mono(self.model.storage_label.clone(), tokens::TEXT_MUTED))
+            .child(list);
+        self.overlay_panel("Model Manager", body, cx)
+    }
+
+    /// Transcript History: persisted sessions with copy, export and delete.
+    fn history_modal(&self, cx: &mut Context<Self>) -> Div {
+        let sessions = self.history.sessions().unwrap_or_default();
+        let mut list = div().flex().flex_col();
+        if sessions.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(surface(tokens::TEXT_MUTED))
+                    .child("No finalized transcript entries yet."),
+            );
+        }
+        for session in sessions {
+            let copy_id = session.session_id.clone();
+            let srt_id = session.session_id.clone();
+            let txt_id = session.session_id.clone();
+            let delete_id = session.session_id.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(surface(tokens::BORDER))
+                    .child(div().flex().flex_col().min_w_0().child(mono(
+                        format!(
+                            "{} · {} entries · {}",
+                            session.session_id,
+                            session.entries,
+                            mox_core::format_size(session.bytes)
+                        ),
+                        tokens::TEXT_MUTED,
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(footer_action("Copy").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Ok(history) = this.history.load_session(&copy_id) {
+                                        let text: Vec<String> = history
+                                            .entries()
+                                            .iter()
+                                            .map(|e| format!("{} | {}", e.original, e.vietnamese))
+                                            .collect();
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            text.join("\n"),
+                                        ));
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                            .child(footer_action("SRT").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.export_session(&srt_id, ExportFormat::Srt);
+                                    cx.notify();
+                                },
+                            )))
+                            .child(footer_action("TXT").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.export_session(&txt_id, ExportFormat::Txt);
+                                    cx.notify();
+                                },
+                            )))
+                            .child(footer_action("Delete").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let _ = this.history.delete_session(&delete_id);
+                                    cx.notify();
+                                },
+                            ))),
+                    ),
+            );
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(mono(self.model.storage_label.clone(), tokens::TEXT_MUTED))
+            .child(list);
+        self.overlay_panel("Transcript History", body, cx)
+    }
+
+    /// Export one session next to the history directory.
+    fn export_session(&self, session: &mox_core::SessionId, format: ExportFormat) {
+        let Ok(history) = self.history.load_session(session) else {
+            return;
+        };
+        let (text, extension) = match format {
+            ExportFormat::Srt => (history.export_srt(), "srt"),
+            ExportFormat::Txt => (history.export_txt(), "txt"),
+        };
+        let path = self
+            .history
+            .dir()
+            .join("exports")
+            .join(format!("{session}.{extension}"));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, text);
+    }
+
+    /// First-run onboarding: permissions, models, extension, pairing, ready.
+    fn first_run_modal(&self, cx: &mut Context<Self>) -> Div {
+        let stt_ready = self
+            .models
+            .active_path(ModelRole::SpeechRecognition)
+            .is_some();
+        let translation_ready = self.models.active_path(ModelRole::Translation).is_some();
+        let extension_ready = self.model.browser.is_connected();
+        let ready = stt_ready && translation_ready && extension_ready;
+        let step = |index: usize, title: &str, detail: String, done: bool| {
+            div()
+                .flex()
+                .items_start()
+                .gap_2()
+                .child(tag(
+                    if done {
+                        format!("{index} ✓")
+                    } else {
+                        format!("{index}")
+                    },
+                    if done {
+                        tokens::ACTIVE_EMERALD_TINT
+                    } else {
+                        tokens::BG
+                    },
+                    if done {
+                        tokens::ON_ACTIVE_EMERALD_TINT
+                    } else {
+                        tokens::TEXT_MUTED
+                    },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(surface(tokens::TEXT_PRIMARY))
+                                .child(title.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(surface(tokens::TEXT_MUTED))
+                                .child(detail),
+                        ),
+                )
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(surface(tokens::TEXT_PRIMARY))
+                    .child("Welcome to SubFlow"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(surface(tokens::TEXT_MUTED))
+                    .child("Real-time Vietnamese subtitles, running entirely on this Mac."),
+            )
+            .child(step(
+                1,
+                "Allow audio capture",
+                "macOS asks for Screen Recording (system audio) or Microphone the first time you start."
+                    .to_owned(),
+                false,
+            ))
+            .child(step(
+                2,
+                "Install a speech and translation model",
+                if stt_ready && translation_ready {
+                    "Models are installed.".to_owned()
+                } else {
+                    "Open the Model Manager and download Whisper + Qwen.".to_owned()
+                },
+                stt_ready && translation_ready,
+            ))
+            .child(step(
+                3,
+                "Install the browser extension",
+                "Load extension/ in Chrome (Developer mode → Load unpacked).".to_owned(),
+                false,
+            ))
+            .child(step(
+                4,
+                "Pair the extension",
+                match &self.model.pairing_code {
+                    Some(code) => format!("Enter the pairing code {code} in the extension popup."),
+                    None => "Start Translation to display the pairing code.".to_owned(),
+                },
+                extension_ready,
+            ))
+            .child(step(
+                5,
+                "Ready to start",
+                if ready {
+                    "Everything is ready. Press Start Translation."
+                } else {
+                    "Finish the steps above, then press Start Translation."
+                }
+                .to_owned(),
+                ready,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(secondary_button("Model Manager").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.overlay = Overlay::ModelManager;
+                            cx.notify();
+                        },
+                    )))
+                    .child(primary_button(if ready { "Done" } else { "Skip for now" }).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.first_run_done = true;
+                            this.overlay = Overlay::None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        self.overlay_panel("Getting Started", body, cx)
     }
 }
 
@@ -923,8 +1465,29 @@ enum InstantOrFinal {
     Final,
 }
 
+/// Transcript export formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Srt,
+    Txt,
+}
+
 impl Render for SetupWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // First run opens onboarding once; afterwards the overlay state is
+        // whatever the user chose.
+        if !self.first_run_done && self.overlay == Overlay::None {
+            self.overlay = Overlay::FirstRun;
+        }
+        // Refresh model/history/latency state each frame so background
+        // downloads and worker output appear without polling the UI thread.
+        if self.overlay == Overlay::ModelManager {
+            self.models.refresh();
+        }
+        self.sync_from_runtime();
+        if self.needs_tick() {
+            self.tick(cx);
+        }
         let modal = self.modal(cx);
         div()
             .flex()
@@ -934,7 +1497,7 @@ impl Render for SetupWindow {
             .text_color(surface(tokens::ON_BG))
             .font_family(tokens::FONT_SANS)
             .text_size(px(13.0))
-            .child(self.header())
+            .child(self.header(cx))
             .child(
                 div()
                     .flex()

@@ -1674,6 +1674,8 @@ Acceptance:
 - Final results remain stable.
 - Stale events are rejected.
 
+Status: implemented. llama.cpp (`llama-cpp-2`, Metal-enabled on Apple) with Qwen GGUF loading/unloading, a language-aware EN/JA/ZH -> VI prompt, greedy deterministic decoding, cooperative cancellation, output validation that never publishes the source or a non-Vietnamese reply, the single-model `SubtitleService` (bounded queue, Final priority, Instant deduplication, staleness rejection, two-segment Final context), and runtime wiring from Whisper through translation to the bridge are in place. Real-inference verification requires a Qwen GGUF; see `crates/translator/tests/qwen_inference.rs` (`MOX_QWEN_MODEL`).
+
 ## Phase 5: Local Bridge
 
 Implement:
@@ -1787,6 +1789,27 @@ Verify:
 - Navigation cleanup.
 - Tab switching.
 - Disconnection recovery.
+
+## 23.3.1 CI Runner Scheduling
+
+GitHub-hosted runners are a shared pool. A job that shows
+"Job is waiting for a hosted runner to come online" has not
+started executing; it is waiting for GitHub to allocate a
+machine, most often for `macos-latest`, which has a smaller
+pool than Linux. This is infrastructure delay, not a
+compilation or test failure: never conclude the application
+is broken from a queued job.
+
+Rules:
+
+- Keep macOS, Linux, Windows, and Browser Extension jobs
+  automatically triggered.
+- Do not add `continue-on-error` to hide real failures.
+- Distinguish runner acquisition from build failures when
+  triaging.
+- macOS verification remains required for changes that touch
+  native audio, GPUI, FFI, the platform-macos crate, or
+  macOS-specific dependencies.
 
 ## 23.4 Performance Tests
 
