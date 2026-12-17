@@ -1,0 +1,16 @@
+[package]
+name = "mox-models"
+description = "Model manifests, discovery, and local storage for mox."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+mox-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

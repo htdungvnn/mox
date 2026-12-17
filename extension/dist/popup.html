@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>mox Subtitle Overlay</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="popup-header">
+        <span class="popup-dot" aria-hidden="true"></span>
+        <h1>mox Subtitle Overlay</h1>
+      </header>
+
+      <label class="field">
+        <span>Bridge address</span>
+        <input id="bridge-url" type="text" placeholder="ws://127.0.0.1:9420" spellcheck="false" />
+      </label>
+
+      <label class="field">
+        <span>Pairing code</span>
+        <input id="pairing-code" type="text" placeholder="MOX-XXXX" spellcheck="false" />
+      </label>
+
+      <button id="connect" type="button" class="primary">Connect</button>
+      <p id="status" class="status" role="status">Not connected</p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>
