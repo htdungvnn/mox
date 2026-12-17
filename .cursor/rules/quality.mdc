@@ -1,0 +1,211 @@
+---
+description: Rust correctness, performance, privacy, browser extension security, subtitle stability, and cross-platform verification.
+globs:
+  - "**/*.rs"
+  - "**/Cargo.toml"
+  - "extension/**"
+  - "**/tests/**"
+  - "**/benches/**"
+alwaysApply: false
+---
+
+# Quality Rules
+
+## Correctness
+
+- Implement requested behavior completely.
+- Preserve existing functionality.
+- Handle expected failures.
+- Avoid speculative fixes.
+- Never suppress compiler errors.
+- Never remove failing tests to hide defects.
+- Never report unverified functionality as working.
+
+## Performance
+
+Optimize for:
+
+1. Low perceived subtitle latency.
+2. Stable translation output.
+3. Low CPU usage.
+4. Predictable memory consumption.
+5. Efficient GPU inference.
+6. Responsive GPUI rendering.
+7. Lightweight extension rendering.
+
+Avoid:
+
+- Blocking audio callbacks.
+- Blocking UI operations.
+- Unbounded queues.
+- Repeated model loading.
+- Excessive allocations.
+- Busy polling.
+- Excessive subtitle DOM updates.
+
+## Latency
+
+The MVP targets approximately 1–2 seconds for completed short-segment translations on suitable hardware.
+
+This is an aspirational target.
+
+Measure:
+
+- Audio capture delay.
+- VAD segmentation.
+- Partial STT.
+- Final STT.
+- Instant translation.
+- Final translation.
+- WebSocket delivery.
+- Extension rendering.
+- End-to-end latency.
+
+Track p50 and p95 where practical.
+
+Do not claim unmeasured improvements.
+
+## Subtitle Stability
+
+Requirements:
+
+- Stable segment IDs.
+- Monotonic revisions.
+- Correct ordering.
+- Stale event rejection.
+- No repeated flickering.
+- No provisional overwrite after finalization.
+- No stale session replay.
+
+Instant may be revised.
+
+Final must remain stable after finalization.
+
+## Translation Quality
+
+Evaluate:
+
+- Meaning preservation.
+- Natural Vietnamese.
+- Context consistency.
+- Technical terminology.
+- English translation.
+- Japanese translation.
+- Chinese translation.
+
+Do not silently sacrifice translation quality for lower latency.
+
+## Privacy
+
+- Offline inference by default.
+- No hidden telemetry.
+- No unauthorized transcript uploads.
+- No plaintext API keys.
+- No credential logging.
+- No hidden recording.
+
+## Local Bridge Security
+
+Verify:
+
+- Loopback-only binding.
+- Client authentication.
+- Origin validation.
+- Message schema validation.
+- Protocol version validation.
+- Payload size limits.
+- Bounded queues.
+- Session cleanup.
+- No token leakage.
+
+## Browser Extension Security
+
+Use minimal permissions.
+
+Do not:
+
+- Read website credentials.
+- Intercept authentication tokens.
+- Capture browser audio.
+- Download media.
+- Modify playback behavior.
+- Inject unrelated functionality.
+
+Isolate extension styles from host website styles.
+
+Prevent subtitle rendering from blocking normal video interactions.
+
+## Browser Compatibility
+
+Verify independently:
+
+- Extension installation.
+- Local WebSocket connection.
+- Authentication.
+- Subtitle injection.
+- Instant updates.
+- Final updates.
+- Fullscreen behavior.
+- Navigation cleanup.
+- Tab switching.
+- Disconnection recovery.
+
+Do not assume identical browser capabilities.
+
+## Testing
+
+Cover:
+
+- Domain logic.
+- Audio buffering.
+- State transitions.
+- Subtitle revisions.
+- Translation ordering.
+- Cancellation.
+- WebSocket authentication.
+- Reconnection.
+- Model validation.
+- Export formatting.
+- Browser rendering.
+
+Use deterministic fixtures where possible.
+
+## Rust Verification
+
+Run applicable commands:
+
+cargo fmt --all -- --check
+cargo check --workspace
+cargo clippy --workspace --all-targets
+cargo test --workspace
+
+## Extension Verification
+
+Use the repository's actual package manager.
+
+Run:
+
+- Build.
+- Type checking.
+- Linting.
+- Unit tests.
+- Browser integration tests.
+
+Do not invent package manager commands before inspecting the repository.
+
+## Definition of Done
+
+A task is complete when:
+
+- Acceptance criteria are satisfied.
+- Relevant code compiles.
+- Relevant tests pass.
+- Expected failures are handled.
+- No known regressions remain.
+- Verification results are reported honestly.
+
+Classify checks as:
+
+- Passed.
+- Failed.
+- Not Verified.

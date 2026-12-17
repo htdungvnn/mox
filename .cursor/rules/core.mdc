@@ -1,0 +1,174 @@
+---
+description: Core product principles, architecture decisions, privacy requirements, and coding agent behavior for the Rust offline subtitle translator.
+alwaysApply: true
+---
+
+# Core Project Rules
+
+## Source of Truth
+
+Follow this priority order:
+
+1. Explicit user instructions.
+2. `docs/SPEC.md`.
+3. Existing verified repository implementation.
+4. Applicable `.cursor/rules/`.
+5. Relevant `.cursor/skills/`.
+
+If the SPEC conflicts with newer user instructions, follow the newer instructions and update affected documentation.
+
+Before coding:
+
+1. Inspect the actual repository.
+2. Read relevant SPEC sections.
+3. Identify existing implementations.
+4. Reuse established interfaces.
+5. Implement only the requested scope.
+
+Never assume the repository matches an earlier plan.
+
+## Technology
+
+- Backend: Rust.
+- Desktop UI: GPUI.
+- Browser UI: WebExtensions.
+- UI Design: Google Stitch MCP.
+- STT: whisper.cpp.
+- Translation: llama.cpp with Qwen GGUF.
+- VAD: Silero VAD or verified equivalent.
+- Desktop targets: macOS, Windows, Linux.
+
+## Product Architecture
+
+The application consists of:
+
+1. Rust Local AI Engine.
+2. GPUI Setup & Control.
+3. Browser Subtitle Extension.
+
+### Rust Responsibilities
+
+- Native system audio capture.
+- Audio processing and VAD.
+- Partial and final speech recognition.
+- Instant and Final translation.
+- Model management.
+- Subtitle event generation.
+- Session history.
+- Authenticated local communication.
+
+### GPUI Responsibilities
+
+- Audio configuration.
+- Model selection and downloads.
+- Translation settings.
+- Start / Pause / Stop.
+- Backend and extension connection status.
+- Transcript history and export.
+
+### Browser Extension Responsibilities
+
+- Receive subtitle events.
+- Render Instant Bottom.
+- Render Final Right.
+- Apply valid revisions.
+- Control caption visibility and appearance.
+- Manage active presentation tab.
+
+The extension must not perform audio capture or AI inference.
+
+## Fixed Product Decisions
+
+- One GPUI Setup & Control window.
+- One browser video tab.
+- One browser subtitle overlay containing two regions.
+- No native GPUI floating captions.
+- No embedded WebView.
+- No native video player.
+- No video downloading.
+- No two-tab audio-ahead processing.
+- No browser playback delay.
+- No browser playback control in MVP.
+
+## Dual-Layer Translation
+
+### Instant
+
+- Fast provisional Vietnamese translation.
+- Displayed at the bottom of the video.
+- May receive controlled revisions.
+- Prioritizes low perceived latency.
+
+### Final
+
+- Context-aware natural Vietnamese translation.
+- Displayed in the right-side panel.
+- Maintains recent finalized entries.
+- Prioritizes translation quality and stability.
+
+Reuse loaded translation models where practical.
+
+## Offline First
+
+Core STT and translation must run locally.
+
+Network access is allowed for:
+
+- Explicit model downloads.
+- Optional BYOK translation.
+- Explicit update checks.
+
+Never silently upload audio or transcripts.
+
+## Privacy
+
+- No mandatory accounts.
+- No mandatory subscriptions.
+- No hidden telemetry.
+- No cloud synchronization.
+- No unauthorized transcript uploads.
+- No credential logging.
+
+## UI Design
+
+Stitch is the authoritative visual design source.
+
+The user provides design URLs in `docs/SPEC.md`.
+
+Cursor must retrieve designs through Stitch MCP.
+
+Do not generate replacement designs without explicit authorization.
+
+Implement:
+
+- Setup & Control using GPUI.
+- Browser Overlay using WebExtension technologies.
+
+## Agent Workflow
+
+For every implementation task:
+
+1. Inspect.
+2. Plan.
+3. Implement.
+4. Test.
+5. Verify.
+6. Report.
+
+Avoid unrelated refactoring.
+
+Do not introduce unnecessary dependencies.
+
+Do not replace production functionality with permanent mocks.
+
+Never claim successful verification without executing the corresponding checks.
+
+## Completion Report
+
+Provide:
+
+- Implemented functionality.
+- Files changed.
+- Verification results.
+- Known limitations.
+- Recommended next step.

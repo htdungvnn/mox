@@ -1,0 +1,308 @@
+---
+description: Rust workspace architecture, crate boundaries, native audio capture, local WebSocket communication, browser extension architecture, and concurrency.
+globs:
+  - "**/*.rs"
+  - "**/Cargo.toml"
+  - "extension/**"
+alwaysApply: false
+---
+
+# Architecture Rules
+
+## Workspace
+
+Maintain the workspace defined in `docs/SPEC.md`.
+
+Recommended crates:
+
+- core
+- platform-macos
+- stt
+- translator
+- models
+- local-bridge
+- ui
+- app
+
+Future platform crates:
+
+- platform-windows
+- platform-linux
+
+Introduce platform crates when implementing their corresponding native integrations.
+
+## Crate Responsibilities
+
+### core
+
+Owns:
+
+- Domain models.
+- Engine interfaces.
+- Pipeline orchestration.
+- Audio buffers.
+- Subtitle events.
+- Translation coordination.
+- Session state.
+- Transcript history.
+- Configuration contracts.
+
+Core must not depend on GPUI or platform-specific APIs.
+
+### platform-macos
+
+Owns:
+
+- ScreenCaptureKit integration.
+- CoreAudio integration where required.
+- Audio permissions.
+- Native device management.
+- Platform-specific resource cleanup.
+
+### stt
+
+Owns:
+
+- whisper.cpp integration.
+- STT model lifecycle.
+- Language detection.
+- Partial transcription.
+- Final transcription.
+- Timestamp extraction.
+
+### translator
+
+Owns:
+
+- llama.cpp integration.
+- GGUF model loading.
+- Instant translation.
+- Final translation.
+- Translation context.
+- Inference scheduling.
+- Optional BYOK adapters.
+
+### models
+
+Owns:
+
+- Model discovery.
+- Model manifests.
+- Downloads.
+- Integrity verification.
+- Model storage.
+- Model lifecycle.
+
+### local-bridge
+
+Owns:
+
+- Loopback WebSocket server.
+- Client authentication.
+- Session pairing.
+- Subtitle event delivery.
+- Connection lifecycle.
+- Reconnection.
+- Client selection.
+
+### ui
+
+Owns:
+
+- GPUI Setup & Control.
+- Model Manager modal.
+- Settings modal.
+- History and Export modal.
+- Presentation state.
+
+Do not implement native floating subtitles in this crate.
+
+### app
+
+Owns:
+
+- Application entrypoint.
+- Runtime initialization.
+- Dependency wiring.
+- Background engine lifecycle.
+- Application shutdown.
+
+## Dependency Direction
+
+Core defines interfaces.
+
+Implementation crates depend on core.
+
+App wires concrete implementations together.
+
+UI consumes application state.
+
+The browser extension communicates through the local bridge.
+
+Avoid circular dependencies.
+
+## Core Interfaces
+
+Define or maintain appropriate abstractions for:
+
+- AudioCapture
+- SttEngine
+- TranslatorEngine
+- ModelRepository
+- SubtitleSink
+- SessionController
+
+Keep interfaces small and platform-independent.
+
+Do not expose native OS types through core interfaces.
+
+## Audio Pipeline
+
+Native Audio Capture
+-> PCM Normalization
+-> Resampling
+-> VAD
+-> Whisper STT
+-> Translation Coordinator
+-> Subtitle Event Bus
+
+Use bounded queues between stages.
+
+Never perform inference inside real-time audio callbacks.
+
+## Dual-Layer Translation
+
+The translation coordinator produces:
+
+- Instant events.
+- Final events.
+
+Use stable segment identifiers.
+
+Every event must contain:
+
+- Session ID.
+- Segment ID.
+- Stage.
+- Revision.
+- Source-relative timestamps.
+- Original transcript.
+- Vietnamese translation.
+- Processing state.
+
+Final supersedes Instant for the same segment.
+
+Reject stale revisions.
+
+Preserve chronological ordering.
+
+## Shared Model Strategy
+
+Default to one loaded translation model.
+
+Do not load separate Instant and Final LLM instances unless explicitly configured.
+
+Use bounded inference scheduling.
+
+Cancel obsolete Instant tasks.
+
+Prevent Final task starvation.
+
+## Local Communication
+
+Use an authenticated loopback WebSocket connection.
+
+Requirements:
+
+- Bind only to loopback interfaces.
+- Authenticate clients.
+- Validate Origin.
+- Validate protocol version.
+- Validate message schemas.
+- Limit payload sizes.
+- Use bounded outgoing queues.
+- Support reconnection.
+- Clean up disconnected sessions.
+
+Never expose the service publicly.
+
+Never use hardcoded authentication tokens.
+
+## Browser Extension
+
+The extension is a presentation client.
+
+It owns:
+
+- Subtitle rendering.
+- Subtitle visibility.
+- Presentation preferences.
+- Active-tab presentation state.
+
+It must not own:
+
+- Audio capture.
+- STT inference.
+- Translation inference.
+- Model management.
+- Video downloading.
+- Playback control.
+
+Use a shared WebExtensions implementation where compatible.
+
+## Background Runtime
+
+The Rust engine must continue running when the GPUI window is hidden.
+
+Define explicit behavior for:
+
+- Minimize.
+- Hide to tray/menu bar.
+- Restore.
+- Stop.
+- Quit.
+
+Never leave orphaned worker threads.
+
+## Concurrency
+
+- Never block the GPUI main thread.
+- Never block audio callbacks.
+- Use bounded channels.
+- Avoid unbounded task spawning.
+- Support cancellation.
+- Prevent deadlocks.
+- Ensure clean shutdown.
+
+## Cross-Platform
+
+Keep shared logic platform-independent.
+
+macOS:
+
+- ScreenCaptureKit.
+- Metal where supported.
+
+Windows:
+
+- WASAPI Loopback.
+- Verified GPU backend.
+
+Linux:
+
+- PipeWire / PulseAudio.
+- Verified GPU backend.
+
+Use conditional compilation where appropriate.
+
+Do not claim platform support without native verification.
+
+## Rust Standards
+
+- Prefer explicit ownership.
+- Avoid unnecessary cloning.
+- Use structured errors.
+- Isolate unsafe FFI.
+- Document safety invariants.
+- Keep public APIs minimal.
+- Avoid unnecessary dependencies.

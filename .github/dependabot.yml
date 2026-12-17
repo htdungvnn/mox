@@ -1,0 +1,87 @@
+version: 2
+
+updates:
+  # ============================================
+  # Rust Dependencies
+  # ============================================
+
+  - package-ecosystem: "cargo"
+    directory: "/"
+
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Asia/Ho_Chi_Minh"
+
+    open-pull-requests-limit: 5
+
+    labels:
+      - "dependencies"
+      - "rust"
+
+    commit-message:
+      prefix: "chore(deps)"
+
+    groups:
+      rust-minor-patch:
+        applies-to: version-updates
+        update-types:
+          - "minor"
+          - "patch"
+
+  # ============================================
+  # Browser Extension Dependencies
+  # ============================================
+
+  - package-ecosystem: "npm"
+    directory: "/extension"
+
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:30"
+      timezone: "Asia/Ho_Chi_Minh"
+
+    open-pull-requests-limit: 5
+
+    labels:
+      - "dependencies"
+      - "extension"
+
+    commit-message:
+      prefix: "chore(deps)"
+
+    groups:
+      extension-minor-patch:
+        applies-to: version-updates
+        update-types:
+          - "minor"
+          - "patch"
+
+  # ============================================
+  # GitHub Actions Dependencies
+  # ============================================
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "10:00"
+      timezone: "Asia/Ho_Chi_Minh"
+
+    open-pull-requests-limit: 5
+
+    labels:
+      - "dependencies"
+      - "github-actions"
+
+    commit-message:
+      prefix: "ci(deps)"
+
+    groups:
+      github-actions:
+        patterns:
+          - "*"
