@@ -1,4 +1,4 @@
-# Project: [App Name] — Offline Real-Time Video Subtitle Translator
+# Project: MOX — Offline Real-Time Video Subtitle Translator
 
 > A lightweight, cross-platform **Rust local AI engine** with a minimal **GPUI Setup & Control** desktop window and a **WebExtension subtitle overlay**.
 >
@@ -339,6 +339,7 @@ Owns:
 Owns:
 
 - whisper.cpp integration.
+- Silero VAD inference.
 - STT model lifecycle.
 - Language detection.
 - Partial transcription.
@@ -1653,6 +1654,8 @@ Acceptance:
 - Timestamps are preserved.
 - UI remains responsive.
 
+Status: implemented. Silero VAD (`silero` ONNX Runtime binding), whisper.cpp (`whisper-rs`) with language detection and partial/final transcription, VAD-driven speech segmentation with bounded buffering, and a worker-thread pipeline feeding the local bridge are in place. Real-speech verification requires a ggml model and a speech WAV; see `crates/ui/tests/stt_integration.rs` (`MOX_WHISPER_MODEL`, `MOX_SPEECH_WAV`).
+
 ## Phase 4: Translation
 
 Implement:
@@ -1819,7 +1822,6 @@ The extension end-to-end test loads the built MV3 extension in real Chromium, pa
 MOX_CHROMIUM_PATH="<path to chrome>" MOX_PLAYWRIGHT_NODE_MODULES="<node_modules with playwright-core>" \
   cargo test -p mox-ui --test extension_e2e -- --ignored --nocapture
 ```
-
 
 Do not invent verification results.
 

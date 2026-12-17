@@ -50,17 +50,28 @@ impl BackendAvailability {
 
 /// Construct the backend for `source`.
 pub fn backend_for(source: AudioSource) -> Box<dyn NativeAudioBackend> {
+    #[cfg(target_os = "macos")]
     match source {
         AudioSource::SystemAudio => Box::new(crate::system_audio::SystemAudioBackend::new()),
         AudioSource::Microphone => Box::new(crate::microphone::MicrophoneBackend::new()),
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Box::new(UnsupportedBackend::new(source))
     }
 }
 
 /// Availability of the native capture stack for `source`.
 pub fn availability(source: AudioSource) -> BackendAvailability {
+    #[cfg(target_os = "macos")]
     match source {
         AudioSource::SystemAudio => crate::system_audio::SystemAudioBackend::new().availability(),
         AudioSource::Microphone => crate::microphone::MicrophoneBackend::new().availability(),
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = source;
+        BackendAvailability::WrongPlatform
     }
 }
 
@@ -180,83 +191,49 @@ pub(crate) fn unavailable_error(availability: BackendAvailability) -> AudioCaptu
     ))
 }
 
-/// Fallback backends for non-macOS hosts: they report the platform
-/// limitation and refuse to start rather than pretending to capture.
+/// Fallback backend for non-macOS hosts: it reports the platform
+/// limitation and refuses to start rather than pretending to capture.
 #[cfg(not(target_os = "macos"))]
-mod unsupported {
+pub struct UnsupportedBackend {
+    source: AudioSource,
+}
 
-    use mox_core::{
-        audio::{AudioDeviceInfo, AudioSource},
-        AudioCaptureError,
-    };
-
-    use crate::{
-        capture::{CapturedBuffer, NativeAudioBackend},
-        native::{BackendAvailability, CallbackSlot},
-    };
-
-    pub struct UnsupportedBackend {
-        source: AudioSource,
+#[cfg(not(target_os = "macos"))]
+impl UnsupportedBackend {
+    pub fn new(source: AudioSource) -> Self {
+        Self { source }
     }
 
-    impl UnsupportedBackend {
-        pub fn new(source: AudioSource) -> Self {
-            Self { source }
-        }
+    pub fn availability(&self) -> BackendAvailability {
+        BackendAvailability::WrongPlatform
+    }
+}
 
-        pub fn availability(&self) -> BackendAvailability {
-            BackendAvailability::WrongPlatform
-        }
+#[cfg(not(target_os = "macos"))]
+impl NativeAudioBackend for UnsupportedBackend {
+    fn source(&self) -> AudioSource {
+        self.source
     }
 
-    impl NativeAudioBackend for UnsupportedBackend {
-        fn source(&self) -> AudioSource {
-            self.source
-        }
-
-        fn permission(&self) -> CapturePermission {
-            CapturePermission::Denied
-        }
-
-        fn devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioCaptureError> {
-            Ok(Vec::new())
-        }
-
-        fn start(
-            &mut self,
-            _device: Option<&str>,
-            callback: Box<dyn FnMut(CapturedBuffer) + Send>,
-        ) -> Result<(), AudioCaptureError> {
-            // Keep the callback type in the signature honest without using it.
-            let _slot: CallbackSlot<Box<dyn FnMut(CapturedBuffer) + Send>> = CallbackSlot::new();
-            drop(callback);
-            Err(crate::native::unavailable_error(self.availability()))
-        }
-
-        fn stop(&mut self) -> Result<(), AudioCaptureError> {
-            Ok(())
-        }
+    fn permission(&self) -> crate::capture::CapturePermission {
+        crate::capture::CapturePermission::Denied
     }
 
-    /// System-audio backend on non-macOS hosts.
-    pub mod system_audio {
-        pub type SystemAudioBackend = super::UnsupportedBackend;
-
-        impl SystemAudioBackend {
-            pub fn new() -> Self {
-                Self::new(mox_core::audio::AudioSource::SystemAudio)
-            }
-        }
+    fn devices(&self) -> Result<Vec<AudioDeviceInfo>, AudioCaptureError> {
+        Ok(Vec::new())
     }
-    /// Microphone backend on non-macOS hosts.
-    pub mod microphone {
-        pub type MicrophoneBackend = super::UnsupportedBackend;
 
-        impl MicrophoneBackend {
-            pub fn new() -> Self {
-                Self::new(mox_core::audio::AudioSource::Microphone)
-            }
-        }
+    fn start(
+        &mut self,
+        _device: Option<&str>,
+        callback: Box<dyn FnMut(CapturedBuffer) + Send>,
+    ) -> Result<(), AudioCaptureError> {
+        drop(callback);
+        Err(unavailable_error(self.availability()))
+    }
+
+    fn stop(&mut self) -> Result<(), AudioCaptureError> {
+        Ok(())
     }
 }
 

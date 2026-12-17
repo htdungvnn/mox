@@ -8,6 +8,10 @@
 //!
 //! Platform-specific code (Objective-C/C frameworks) is confined to this crate.
 
+// FFI against Apple frameworks intrinsically requires `unsafe`; the workspace
+// warns on it, which `-D warnings` in CI would otherwise turn into an error.
+#![allow(unsafe_code)]
+
 use mox_core::{
     audio::{AudioDeviceInfo, AudioSource},
     AudioCapture, AudioCaptureError, AudioFrameSink,
@@ -23,11 +27,6 @@ pub mod macos_support;
 pub mod microphone;
 #[cfg(target_os = "macos")]
 pub mod system_audio;
-#[cfg(not(target_os = "macos"))]
-pub use native::microphone;
-#[cfg(not(target_os = "macos"))]
-pub use native::system_audio;
-
 pub use capture::{
     start_capture, ActiveCapture, CapturePermission, CapturePipeline, CapturedBuffer,
     NativeAudioBackend,
