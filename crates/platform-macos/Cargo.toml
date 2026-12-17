@@ -7,7 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+mox-core.workspace = true
+screencapturekit.workspace = true
+coreaudio-rs.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+block2.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 mox-core.workspace = true
 
 [lints]

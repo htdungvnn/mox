@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "Displays Vietnamese subtitles from the local mox translator on video pages.",
   "minimum_chrome_version": "116",
-  "permissions": ["storage", "activeTab"],
+  "permissions": ["storage", "activeTab", "tabs"],
   "host_permissions": ["ws://127.0.0.1/*", "ws://localhost/*"],
   "background": {
     "service_worker": "background.js",

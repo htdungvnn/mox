@@ -20,6 +20,8 @@ interface StoredSettings {
 }
 
 let socket: WebSocket | null = null;
+/** Pairing code advertised by the bridge, forwarded to the popup. */
+let pairingInfo: { code: string; expiresInSecs: number } | null = null;
 let reconnectDelay = RECONNECT_MIN_MS;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -57,6 +59,8 @@ async function connect(): Promise<void> {
       protocol_version: PROTOCOL_VERSION,
       pairing_code: pairingCode,
       client_name: `mox-extension/${chrome.runtime.getManifest().version}`,
+      // The bridge validates this against its allowlist as defense in depth.
+      origin: `chrome-extension://${chrome.runtime.id}`,
     });
     pingTimer = setInterval(() => {
       nonce += 1;
@@ -85,9 +89,26 @@ async function connect(): Promise<void> {
   });
 }
 
+function reportStatus(status: string): void {
+  // Popup may not be open; ignore the "no receiver" error.
+  void chrome.runtime.sendMessage({ type: "mox.bridge-status", status }).catch(() => {});
+}
+
 function handleServerMessage(message: ServerToClient): void {
   switch (message.type) {
+    case "hello":
+      pairingInfo = message.pairing
+        ? { code: message.pairing.code, expiresInSecs: message.pairing.expires_in_secs }
+        : null;
+      reportStatus(
+        pairingInfo
+          ? `Bridge ready. Pairing code: ${pairingInfo.code}`
+          : "Bridge connected.",
+      );
+      void chrome.storage.local.set({ "mox.bridge.pairingInfo": pairingInfo });
+      break;
     case "paired":
+      reportStatus("Paired with mox.");
       break;
     case "subtitle": {
       const event = message as unknown;
@@ -96,7 +117,10 @@ function handleServerMessage(message: ServerToClient): void {
       break;
     }
     case "pairing_rejected":
-    case "hello":
+      // Do not hammer the bridge with the same rejected code.
+      reportStatus(`Pairing rejected: ${message.reason}`);
+      reconnectDelay = RECONNECT_MAX_MS;
+      break;
     case "pong":
     case "status":
       break;
@@ -104,7 +128,13 @@ function handleServerMessage(message: ServerToClient): void {
 }
 
 async function forwardToActiveTab(event: Record<string, unknown>): Promise<void> {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  // Pick the active tab of the last focused window, skipping extension pages
+  // (e.g. our own popup) so subtitles only ever go to a presentation tab.
+  const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const tab = tabs.find((candidate) => {
+    const url = candidate.url ?? "";
+    return /^https?:/.test(url) && candidate.id !== undefined;
+  });
   if (tab?.id === undefined) return;
   try {
     await chrome.tabs.sendMessage(tab.id, { type: "mox.subtitle", event });
@@ -140,8 +170,12 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
   if (typeof message !== "object" || message === null) return false;
-  const msg = message as { type?: string };
-  if (msg.type === "mox.connect") {
+  const msg = message as { type?: string; preferences?: Record<string, unknown> };
+  if (msg.type === "mox.preferences" && msg.preferences) {
+    // The bridge expects a nested `preferences` payload object.
+    void send({ type: "preferences", ...msg.preferences } as unknown as ClientToServer);
+    sendResponse({ ok: true });
+  } else if (msg.type === "mox.connect") {
     void connect();
     sendResponse({ ok: true });
   } else if (msg.type === "mox.reconnect") {

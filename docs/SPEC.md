@@ -1613,6 +1613,8 @@ Acceptance:
 - Extension builds.
 - No unnecessary dependencies.
 
+Status: implemented and verified.
+
 ## Phase 2: Native Audio Capture
 
 Implement:
@@ -1631,6 +1633,8 @@ Acceptance:
 - Speech segments are produced.
 - Timestamps are preserved.
 - Capture stops cleanly.
+
+Status: native ScreenCaptureKit system audio and CoreAudio microphone capture, permissions, PCM normalization, 16 kHz resampling, bounded channels, and the audio activity meter are implemented and verified against real hardware. VAD is the next step (Phase 3).
 
 ## Phase 3: Speech Recognition
 
@@ -1684,6 +1688,8 @@ Acceptance:
 - Events arrive correctly.
 - Unauthorized clients are rejected.
 - Disconnects are handled.
+
+Status: implemented and verified (pairing codes, session tokens, origin and protocol-version checks, size limits, rate limiting, bounded queues, ping/pong, reconnection, and real-browser subtitle delivery).
 
 ## Phase 6: UI Implementation
 
@@ -1806,6 +1812,14 @@ cargo test --workspace
 ```
 
 Run extension build, lint, unit tests, and browser integration tests using the actual package manager configured in the repository.
+
+The extension end-to-end test loads the built MV3 extension in real Chromium, pairs it with a live bridge, and asserts that both subtitle regions render. It is ignored by default because it needs a browser binary and Playwright's Node packages:
+
+```bash
+MOX_CHROMIUM_PATH="<path to chrome>" MOX_PLAYWRIGHT_NODE_MODULES="<node_modules with playwright-core>" \
+  cargo test -p mox-ui --test extension_e2e -- --ignored --nocapture
+```
+
 
 Do not invent verification results.
 

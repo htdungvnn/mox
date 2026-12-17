@@ -2,8 +2,7 @@
 
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, IntoElement, Render, Stateful, Window};
 use mox_core::{
-    ids::SessionId,
-    session::{BrowserConnectionStatus, EngineStatus, TranslationSession},
+    session::{BrowserConnectionStatus, EngineStatus},
     AudioSource, RecognitionLanguage,
 };
 
@@ -12,6 +11,7 @@ use crate::{
         activity_meter, card, danger_button, divider, footer_action, mono, primary_button,
         secondary_button, section_label, status_pill, surface, tag,
     },
+    runtime::Runtime,
     tokens,
 };
 
@@ -41,6 +41,8 @@ pub struct SetupWindowModel {
     pub pairing_code: Option<String>,
     pub bridge_address: String,
     pub history_len: usize,
+    /// Last error reported by the runtime, shown verbatim to the user.
+    pub error: Option<String>,
 }
 
 impl Default for SetupWindowModel {
@@ -57,20 +59,17 @@ impl Default for SetupWindowModel {
             browser: BrowserConnectionStatus::Disconnected,
             engine: EngineStatus::Idle,
             pairing_code: None,
-            bridge_address: format!("ws://127.0.0.1:{}", mox_core_bridge_port()),
+            bridge_address: format!("ws://127.0.0.1:{}", mox_local_bridge::DEFAULT_PORT),
             history_len: 0,
+            error: None,
         }
     }
-}
-
-fn mox_core_bridge_port() -> u16 {
-    9420
 }
 
 /// Root view of the Setup & Control window.
 pub struct SetupWindow {
     model: SetupWindowModel,
-    session: Option<TranslationSession>,
+    runtime: Runtime,
     overlay: Overlay,
 }
 
@@ -78,9 +77,32 @@ impl SetupWindow {
     pub fn new(model: SetupWindowModel) -> Self {
         Self {
             model,
-            session: None,
+            runtime: Runtime::new(),
             overlay: Overlay::None,
         }
+    }
+
+    /// Access the runtime driving this window (tests, app wiring).
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    /// Replace the runtime (used by the app binary and tests).
+    pub fn with_runtime(mut self, runtime: Runtime) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Sync presentation state from the runtime's current snapshot.
+    fn sync_from_runtime(&mut self) {
+        let snapshot = self.runtime.snapshot();
+        self.model.engine = snapshot.engine;
+        self.model.browser = snapshot.browser;
+        self.model.audio_level = snapshot.audio_level;
+        self.model.pairing_code = snapshot.pairing_code;
+        self.model.bridge_address = snapshot.bridge_address;
+        self.model.audio_source = snapshot.capture_source;
+        self.model.error = snapshot.last_error;
     }
 
     pub fn model(&self) -> &SetupWindowModel {
@@ -92,54 +114,32 @@ impl SetupWindow {
     }
 
     fn start(&mut self) {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.status().is_active())
-        {
+        if self.runtime.engine_status().is_active() {
             return;
         }
-        let id = SessionId::new(format!(
-            "session-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or_default()
-        ));
-        match TranslationSession::start(id) {
-            Ok(mut session) => {
-                let _ = session.mark_running();
-                session.set_browser(self.model.browser);
-                self.model.engine = session.status();
-                self.session = Some(session);
-            }
-            Err(_error) => {
-                self.model.engine = EngineStatus::Failed;
-            }
-        }
+        // Start the session and bridge, then attempt real audio capture.
+        // Capture errors (permissions, unsupported host) are reported, never
+        // hidden: the session still runs so the extension can connect.
+        let _ = self.runtime.start();
+        let _ = self.runtime.start_capture();
+        self.sync_from_runtime();
     }
 
     fn pause_or_resume(&mut self) {
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        let result = match session.status() {
-            EngineStatus::Paused => session.resume(),
-            EngineStatus::Running => session.pause(),
+        let result = match self.runtime.engine_status() {
+            EngineStatus::Paused => self.runtime.resume(),
+            EngineStatus::Running => self.runtime.pause(),
             _ => Ok(()),
         };
-        if result.is_ok() {
-            self.model.engine = session.status();
+        if let Err(error) = result {
+            self.model.error = Some(error.to_string());
         }
+        self.sync_from_runtime();
     }
 
     fn stop(&mut self) {
-        if let Some(session) = self.session.as_mut() {
-            if session.stop().is_ok() {
-                self.model.engine = session.status();
-            }
-        }
-        self.session = None;
+        self.runtime.stop();
+        self.sync_from_runtime();
     }
 
     fn is_active(&self) -> bool {
@@ -617,6 +617,17 @@ impl SetupWindow {
                         .text_color(surface(tokens::TEXT_MUTED))
                         .child("Translation runs locally in the background."),
                 );
+
+            // The runtime's last error (permissions, capture, bridge) is shown
+            // verbatim so failures are never silent.
+            if let Some(error) = self.model.error.clone() {
+                area = area.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(surface(tokens::ERROR_RED))
+                        .child(error),
+                );
+            }
         }
         area
     }
