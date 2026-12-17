@@ -57,6 +57,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # Scheduling waits (a hosted runner pooling the job) are
+      # infrastructure delays, not build failures. Recording when the
+      # runner picked the job up makes that distinction visible in logs.
+      - name: Report runner start
+        shell: bash
+        run: |
+          echo "Runner: ${{ runner.name }}"
+          echo "OS: ${{ runner.os }} (${{ runner.arch }})"
+          echo "Job started at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
