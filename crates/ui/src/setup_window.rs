@@ -2,8 +2,7 @@
 
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, IntoElement, Render, Stateful, Window};
 use mox_core::{
-    ids::SessionId,
-    session::{BrowserConnectionStatus, EngineStatus, TranslationSession},
+    session::{BrowserConnectionStatus, EngineStatus},
     AudioSource, RecognitionLanguage,
 };
 
@@ -12,6 +11,7 @@ use crate::{
         activity_meter, card, danger_button, divider, footer_action, mono, primary_button,
         secondary_button, section_label, status_pill, surface, tag,
     },
+    runtime::{Runtime, SttState},
     tokens,
 };
 
@@ -41,6 +41,14 @@ pub struct SetupWindowModel {
     pub pairing_code: Option<String>,
     pub bridge_address: String,
     pub history_len: usize,
+    /// Last error reported by the runtime, shown verbatim to the user.
+    pub error: Option<String>,
+    /// Coarse speech-recognition state.
+    pub stt: SttState,
+    /// True while Silero VAD reports speech.
+    pub vad_active: bool,
+    /// Whether a whisper model file is installed.
+    pub stt_model_loaded: bool,
 }
 
 impl Default for SetupWindowModel {
@@ -57,20 +65,20 @@ impl Default for SetupWindowModel {
             browser: BrowserConnectionStatus::Disconnected,
             engine: EngineStatus::Idle,
             pairing_code: None,
-            bridge_address: format!("ws://127.0.0.1:{}", mox_core_bridge_port()),
+            bridge_address: format!("ws://127.0.0.1:{}", mox_local_bridge::DEFAULT_PORT),
             history_len: 0,
+            error: None,
+            stt: SttState::Idle,
+            vad_active: false,
+            stt_model_loaded: false,
         }
     }
-}
-
-fn mox_core_bridge_port() -> u16 {
-    9420
 }
 
 /// Root view of the Setup & Control window.
 pub struct SetupWindow {
     model: SetupWindowModel,
-    session: Option<TranslationSession>,
+    runtime: Runtime,
     overlay: Overlay,
 }
 
@@ -78,9 +86,36 @@ impl SetupWindow {
     pub fn new(model: SetupWindowModel) -> Self {
         Self {
             model,
-            session: None,
+            runtime: Runtime::new(),
             overlay: Overlay::None,
         }
+    }
+
+    /// Access the runtime driving this window (tests, app wiring).
+    pub fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    /// Replace the runtime (used by the app binary and tests).
+    pub fn with_runtime(mut self, runtime: Runtime) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Sync presentation state from the runtime's current snapshot.
+    fn sync_from_runtime(&mut self) {
+        let snapshot = self.runtime.snapshot();
+        self.model.engine = snapshot.engine;
+        self.model.browser = snapshot.browser;
+        self.model.audio_level = snapshot.audio_level;
+        self.model.pairing_code = snapshot.pairing_code;
+        self.model.bridge_address = snapshot.bridge_address;
+        self.model.audio_source = snapshot.capture_source;
+        self.model.error = snapshot.last_error;
+        self.model.stt = snapshot.stt;
+        self.model.vad_active = snapshot.vad_active;
+        self.model.stt_model_loaded = snapshot.stt_model_loaded;
+        self.model.history_len = snapshot.metrics.finals as usize;
     }
 
     pub fn model(&self) -> &SetupWindowModel {
@@ -92,54 +127,38 @@ impl SetupWindow {
     }
 
     fn start(&mut self) {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.status().is_active())
-        {
+        if self.runtime.engine_status().is_active() {
             return;
         }
-        let id = SessionId::new(format!(
-            "session-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or_default()
-        ));
-        match TranslationSession::start(id) {
-            Ok(mut session) => {
-                let _ = session.mark_running();
-                session.set_browser(self.model.browser);
-                self.model.engine = session.status();
-                self.session = Some(session);
-            }
-            Err(_error) => {
-                self.model.engine = EngineStatus::Failed;
-            }
+        // Start the session and bridge, then the STT worker and real audio
+        // capture. Errors (missing model, permissions, unsupported host) are
+        // reported verbatim and never hidden.
+        if let Err(error) = self.runtime.start() {
+            self.model.error = Some(error.to_string());
+            self.sync_from_runtime();
+            return;
         }
+        if let Err(error) = self.runtime.start_capture() {
+            self.model.error = Some(error.to_string());
+        }
+        self.sync_from_runtime();
     }
 
     fn pause_or_resume(&mut self) {
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        let result = match session.status() {
-            EngineStatus::Paused => session.resume(),
-            EngineStatus::Running => session.pause(),
+        let result = match self.runtime.engine_status() {
+            EngineStatus::Paused => self.runtime.resume(),
+            EngineStatus::Running => self.runtime.pause(),
             _ => Ok(()),
         };
-        if result.is_ok() {
-            self.model.engine = session.status();
+        if let Err(error) = result {
+            self.model.error = Some(error.to_string());
         }
+        self.sync_from_runtime();
     }
 
     fn stop(&mut self) {
-        if let Some(session) = self.session.as_mut() {
-            if session.stop().is_ok() {
-                self.model.engine = session.status();
-            }
-        }
-        self.session = None;
+        self.runtime.stop();
+        self.sync_from_runtime();
     }
 
     fn is_active(&self) -> bool {
@@ -325,13 +344,31 @@ impl SetupWindow {
                     .child(activity_meter(self.model.audio_level)),
             )
             .child(
-                div().flex().items_center().gap_2().child(mono(
-                    self.model
-                        .input_device
-                        .clone()
-                        .unwrap_or_else(|| "Default input device".to_owned()),
-                    tokens::TEXT_MUTED,
-                )),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(mono(
+                        self.model
+                            .input_device
+                            .clone()
+                            .unwrap_or_else(|| "Default input device".to_owned()),
+                        tokens::TEXT_MUTED,
+                    ))
+                    .child(tag(
+                        self.model.stt.label(),
+                        if self.model.vad_active {
+                            tokens::ACTIVE_EMERALD_TINT
+                        } else {
+                            tokens::BG
+                        },
+                        if self.model.vad_active {
+                            tokens::ON_ACTIVE_EMERALD_TINT
+                        } else {
+                            tokens::TEXT_MUTED
+                        },
+                    )),
             )
     }
 
@@ -419,6 +456,11 @@ impl SetupWindow {
     }
 
     fn models_card(&self, cx: &mut Context<Self>) -> Div {
+        let stt_model = if self.model.stt_model_loaded {
+            self.model.stt_model.clone()
+        } else {
+            None
+        };
         div()
             .flex()
             .flex_col()
@@ -427,7 +469,7 @@ impl SetupWindow {
             .border_1()
             .border_color(surface(tokens::BORDER))
             .overflow_hidden()
-            .child(self.model_row("Speech Recognition", &self.model.stt_model, cx))
+            .child(self.model_row("Speech Recognition", &stt_model, cx))
             .child(divider())
             .child(self.model_row("Translation", &self.model.translation_model, cx))
     }
@@ -566,10 +608,18 @@ impl SetupWindow {
             let paused = self.model.engine == EngineStatus::Paused;
             let status_line = if paused {
                 "Paused · Audio capture suspended".to_owned()
-            } else if self.model.browser.is_connected() {
-                "Active · Streaming subtitles to Browser Extension".to_owned()
             } else {
-                "Active · Waiting for Browser Extension".to_owned()
+                let stt = match self.model.stt {
+                    SttState::Speech => "speech detected",
+                    SttState::Transcribing => "transcribing",
+                    SttState::Failed => "STT failed",
+                    _ => "listening",
+                };
+                if self.model.browser.is_connected() {
+                    format!("Active · {stt} · Streaming to Browser Extension")
+                } else {
+                    format!("Active · {stt} · Waiting for Browser Extension")
+                }
             };
             let status_color = if self.model.browser.is_connected() {
                 tokens::ON_ACTIVE_EMERALD_TINT
@@ -603,6 +653,14 @@ impl SetupWindow {
                         ),
                 )
                 .child(mono(status_line, status_color));
+            if let Some(error) = self.model.error.clone() {
+                area = area.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(surface(tokens::ERROR_RED))
+                        .child(error),
+                );
+            }
         } else {
             area = area
                 .child(primary_button("Start Translation").on_click(cx.listener(
@@ -617,6 +675,17 @@ impl SetupWindow {
                         .text_color(surface(tokens::TEXT_MUTED))
                         .child("Translation runs locally in the background."),
                 );
+
+            // The runtime's last error (permissions, capture, bridge) is shown
+            // verbatim so failures are never silent.
+            if let Some(error) = self.model.error.clone() {
+                area = area.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(surface(tokens::ERROR_RED))
+                        .child(error),
+                );
+            }
         }
         area
     }

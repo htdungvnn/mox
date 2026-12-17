@@ -15,7 +15,7 @@ when enabled.
 
 Alternatively contact:
 
-[SECURITY_CONTACT_EMAIL]
+htdung.vnn@gmail.com
 
 ## Security Scope
 

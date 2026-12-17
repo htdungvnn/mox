@@ -1,4 +1,4 @@
-# Project: [App Name] — Offline Real-Time Video Subtitle Translator
+# Project: MOX — Offline Real-Time Video Subtitle Translator
 
 > A lightweight, cross-platform **Rust local AI engine** with a minimal **GPUI Setup & Control** desktop window and a **WebExtension subtitle overlay**.
 >
@@ -339,6 +339,7 @@ Owns:
 Owns:
 
 - whisper.cpp integration.
+- Silero VAD inference.
 - STT model lifecycle.
 - Language detection.
 - Partial transcription.
@@ -1613,6 +1614,8 @@ Acceptance:
 - Extension builds.
 - No unnecessary dependencies.
 
+Status: implemented and verified.
+
 ## Phase 2: Native Audio Capture
 
 Implement:
@@ -1632,6 +1635,8 @@ Acceptance:
 - Timestamps are preserved.
 - Capture stops cleanly.
 
+Status: native ScreenCaptureKit system audio and CoreAudio microphone capture, permissions, PCM normalization, 16 kHz resampling, bounded channels, and the audio activity meter are implemented and verified against real hardware. VAD is the next step (Phase 3).
+
 ## Phase 3: Speech Recognition
 
 Implement:
@@ -1648,6 +1653,8 @@ Acceptance:
 - EN/JP/ZH are supported.
 - Timestamps are preserved.
 - UI remains responsive.
+
+Status: implemented. Silero VAD (`silero` ONNX Runtime binding), whisper.cpp (`whisper-rs`) with language detection and partial/final transcription, VAD-driven speech segmentation with bounded buffering, and a worker-thread pipeline feeding the local bridge are in place. Real-speech verification requires a ggml model and a speech WAV; see `crates/ui/tests/stt_integration.rs` (`MOX_WHISPER_MODEL`, `MOX_SPEECH_WAV`).
 
 ## Phase 4: Translation
 
@@ -1684,6 +1691,8 @@ Acceptance:
 - Events arrive correctly.
 - Unauthorized clients are rejected.
 - Disconnects are handled.
+
+Status: implemented and verified (pairing codes, session tokens, origin and protocol-version checks, size limits, rate limiting, bounded queues, ping/pong, reconnection, and real-browser subtitle delivery).
 
 ## Phase 6: UI Implementation
 
@@ -1806,6 +1815,13 @@ cargo test --workspace
 ```
 
 Run extension build, lint, unit tests, and browser integration tests using the actual package manager configured in the repository.
+
+The extension end-to-end test loads the built MV3 extension in real Chromium, pairs it with a live bridge, and asserts that both subtitle regions render. It is ignored by default because it needs a browser binary and Playwright's Node packages:
+
+```bash
+MOX_CHROMIUM_PATH="<path to chrome>" MOX_PLAYWRIGHT_NODE_MODULES="<node_modules with playwright-core>" \
+  cargo test -p mox-ui --test extension_e2e -- --ignored --nocapture
+```
 
 Do not invent verification results.
 

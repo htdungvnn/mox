@@ -9,6 +9,7 @@
 pub mod protocol;
 pub mod secret;
 pub mod security;
+pub mod server;
 
 pub use protocol::{
     BridgeEnvelope, ClientHello, ClientSubtitleMessage, ClientToServer, PairingInfo, ServerHello,
@@ -16,6 +17,9 @@ pub use protocol::{
 };
 pub use secret::redacted_debug;
 pub use security::{OriginDecision, PairingAttempt, PairingSecret, SessionToken};
+pub use server::{
+    BridgeConfig, BridgeError, BridgePublisher, BridgeServer, BridgeStatus, PublisherSink,
+};
 
 /// Default loopback port used by the local bridge.
 pub const DEFAULT_PORT: u16 = 9420;

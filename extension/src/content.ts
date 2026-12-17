@@ -135,16 +135,19 @@ function applyVisibility(): void {
 function toggleInstant(): void {
   state.instantVisible = !state.instantVisible;
   applyVisibility();
+  publishPreferences();
 }
 
 function toggleFinal(): void {
   state.finalVisible = !state.finalVisible;
   applyVisibility();
+  publishPreferences();
 }
 
 function stepFont(delta: number): void {
   state.fontScale = Math.min(1.5, Math.max(0.75, state.fontScale + delta * 0.125));
   applyVisibility();
+  publishPreferences();
 }
 
 function cycleOpacity(): void {
@@ -152,11 +155,13 @@ function cycleOpacity(): void {
   const index = levels.indexOf(state.opacity);
   state.opacity = levels[(index + 1) % levels.length] ?? 0.8;
   applyVisibility();
+  publishPreferences();
 }
 
 function collapseFinal(): void {
   state.finalCollapsed = !state.finalCollapsed;
   applyVisibility();
+  publishPreferences();
 }
 
 function hideOverlay(): void {
@@ -197,6 +202,24 @@ function handleEvent(raw: unknown): void {
   state.store.bindSession(event.session_id);
   const result = state.store.apply(event, shortLanguageTag(event.language));
   if (result.accepted) render();
+}
+
+/** Push current presentation preferences to the background worker. */
+function publishPreferences(): void {
+  void chrome.runtime
+    .sendMessage({
+      type: "mox.preferences",
+      preferences: {
+        instant_visible: state.instantVisible,
+        final_visible: state.finalVisible,
+        font_scale: state.fontScale,
+        background_opacity: state.opacity,
+        final_panel_collapsed: state.finalCollapsed,
+      },
+    })
+    .catch(() => {
+      // Service worker asleep; the next toggle retries.
+    });
 }
 
 chrome.runtime.onMessage.addListener((message: unknown) => {

@@ -109,6 +109,13 @@ pub enum ServerToClient {
 /// Maximum accepted JSON payload size for a single bridge message (1 MiB).
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
+/// Smaller per-frame limit for inbound browser messages.
+///
+/// The extension only sends small control frames (hello, pair, ping,
+/// preferences). Subtitle traffic flows the other way, so a tight limit here
+/// bounds memory use from a misbehaving client.
+pub const MAX_CLIENT_MESSAGE_BYTES: usize = 64 * 1024;
+
 /// Parse a raw client frame with schema and size validation.
 pub fn parse_client_message(raw: &[u8]) -> Result<ClientToServer, BridgeError> {
     if raw.len() > MAX_MESSAGE_BYTES {
@@ -121,8 +128,25 @@ pub fn parse_client_message(raw: &[u8]) -> Result<ClientToServer, BridgeError> {
 }
 
 /// Serialize a server frame.
+///
+/// `Subtitle` is flattened onto the envelope: the event already carries
+/// `"type":"subtitle"`, so the envelope's tag and the event's own field must
+/// not both appear (duplicate JSON keys break strict deserializers).
 pub fn encode_server_message(message: &ServerToClient) -> Result<String, BridgeError> {
-    let encoded = serde_json::to_string(message)?;
+    let encoded = match message {
+        ServerToClient::Subtitle(event) => {
+            let mut object = match serde_json::to_value(event.as_ref())? {
+                serde_json::Value::Object(object) => object,
+                other => return Err(BridgeError::InvalidEnvelope(other.to_string())),
+            };
+            object.insert(
+                "type".to_owned(),
+                serde_json::Value::String("subtitle".to_owned()),
+            );
+            serde_json::to_string(&serde_json::Value::Object(object))?
+        }
+        other => serde_json::to_string(other)?,
+    };
     if encoded.len() > MAX_MESSAGE_BYTES {
         return Err(BridgeError::MessageTooLarge {
             size: encoded.len(),
@@ -130,6 +154,22 @@ pub fn encode_server_message(message: &ServerToClient) -> Result<String, BridgeE
         });
     }
     Ok(encoded)
+}
+
+/// Parse a raw server frame (used by the extension's TS client and tests).
+pub fn parse_server_message(raw: &[u8]) -> Result<ServerToClient, BridgeError> {
+    if raw.len() > MAX_MESSAGE_BYTES {
+        return Err(BridgeError::MessageTooLarge {
+            size: raw.len(),
+            limit: MAX_MESSAGE_BYTES,
+        });
+    }
+    let value: serde_json::Value = serde_json::from_slice(raw)?;
+    if value.get("type").and_then(|t| t.as_str()) == Some("subtitle") {
+        let event: SubtitleEvent = serde_json::from_value(value)?;
+        return Ok(ServerToClient::Subtitle(Box::new(event)));
+    }
+    serde_json::from_value(value).map_err(BridgeError::from)
 }
 
 /// Generic envelope for transports that wrap payloads as text.
@@ -161,6 +201,8 @@ pub enum BridgeError {
     OriginRejected(String),
     #[error("session token expired")]
     SessionExpired,
+    #[error("envelope could not be represented as a JSON object: {0}")]
+    InvalidEnvelope(String),
 }
 
 /// Validate the protocol version from a client handshake.
@@ -244,6 +286,10 @@ mod tests {
         let encoded = encode_server_message(&msg).expect("encode");
         assert!(encoded.contains("\"type\":\"subtitle\""));
         assert!(encoded.contains("\"vietnamese\":\"xin chào\""));
+        // Exactly one discriminator key, no duplicate JSON fields.
+        assert_eq!(encoded.matches("\"type\"").count(), 1);
+        let decoded = parse_server_message(encoded.as_bytes()).expect("decode");
+        assert_eq!(decoded, msg);
     }
 
     #[test]

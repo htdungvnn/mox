@@ -1,0 +1,554 @@
+//! Streaming pipeline glue: VAD decisions -> speech segments -> subtitle
+//! events.
+//!
+//! ```text
+//! AudioFrame --> SegmentBuffer (bounded) --> SpeechStream --partial/final--> SubtitleAssembler
+//!                    ^                                             |
+//!                    +--------------- VadFrame --------------------+
+//! ```
+//!
+//! The pipeline is pure state and never runs inference. The runtime takes the
+//! [`SpeechUpdate`]s, transcribes them on a worker thread, and feeds the text
+//! back through [`SubtitleAssembler`].
+
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
+
+use crate::{
+    audio::{AudioFrame, SampleRate},
+    ids::{Revision, SegmentId, SessionId},
+    language::Language,
+    speech::SpeechSegmentKind,
+    subtitle::{SegmentTracker, SubtitleEvent},
+    vad::{SpeechRun, SpeechSegmenter, VadConfig, VadFrame},
+};
+
+/// Tuning for turning VAD runs into STT work.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamConfig {
+    /// How often a provisional transcript is requested while speech lasts.
+    pub partial_interval: Duration,
+    /// Longest provisional window; older audio is trimmed from the front.
+    pub max_partial_window: Duration,
+    /// Bounded audio retention for a single open segment.
+    pub max_buffer: Duration,
+    pub vad: VadConfig,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            partial_interval: Duration::from_millis(800),
+            max_partial_window: Duration::from_secs(10),
+            max_buffer: Duration::from_secs(30),
+            vad: VadConfig::default(),
+        }
+    }
+}
+
+/// Counters describing pipeline pressure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamStats {
+    /// Speech segments opened.
+    pub segments: u64,
+    /// Provisional windows requested.
+    pub partials: u64,
+    /// Final windows requested.
+    pub finals: u64,
+    /// Samples discarded because the buffer overflowed.
+    pub dropped_samples: u64,
+}
+
+/// Work item produced by the stream for the recognizer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeechUpdate {
+    pub segment_id: SegmentId,
+    pub kind: SpeechSegmentKind,
+    /// Segment-relative window (already trimmed), 16 kHz mono.
+    pub audio: AudioFrame,
+    /// Source-relative start of the speech run.
+    pub speech_start: Duration,
+    /// Source-relative end of the speech observed so far.
+    pub speech_end: Duration,
+    /// True when a final window was cut at `max_speech`.
+    pub cut: bool,
+}
+
+/// Bounded, sample-accurate audio retention.
+///
+/// Old samples are dropped (and counted) rather than blocking the audio
+/// callback; `start` always describes the first retained sample so timestamps
+/// stay correct after a drop.
+#[derive(Debug)]
+pub struct SegmentBuffer {
+    samples: VecDeque<f32>,
+    sample_rate: SampleRate,
+    start: Duration,
+    capacity: usize,
+    dropped: u64,
+}
+
+impl SegmentBuffer {
+    pub fn new(sample_rate: SampleRate, capacity: Duration) -> Self {
+        let capacity = (capacity.as_secs_f64() * f64::from(sample_rate.hz())).ceil() as usize;
+        Self {
+            samples: VecDeque::with_capacity(capacity.clamp(1, 1 << 20)),
+            sample_rate,
+            start: Duration::ZERO,
+            capacity: capacity.max(1),
+            dropped: 0,
+        }
+    }
+
+    pub fn start(&self) -> Duration {
+        self.start
+    }
+
+    pub fn end(&self) -> Duration {
+        self.start
+            + Duration::from_secs_f64(self.samples.len() as f64 / f64::from(self.sample_rate.hz()))
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Append a frame. Frames that do not continue the retained timeline are
+    /// rejected; when over capacity the oldest samples are discarded.
+    pub fn push(&mut self, frame: &AudioFrame) -> bool {
+        if frame.sample_rate() != self.sample_rate {
+            return false;
+        }
+        if self.is_empty() {
+            self.start = frame.start();
+        } else if frame.start() != self.end() {
+            // A gap or overlap would corrupt timestamps; reject it.
+            return false;
+        }
+        self.samples.extend(frame.samples().iter().copied());
+        let excess = self.samples.len().saturating_sub(self.capacity);
+        if excess > 0 {
+            self.samples.drain(..excess);
+            self.start += Duration::from_secs_f64(excess as f64 / f64::from(self.sample_rate.hz()));
+            self.dropped += excess as u64;
+        }
+        true
+    }
+
+    /// Extract `start..end` (clamped to what is retained) as a frame.
+    pub fn slice(&self, start: Duration, end: Duration) -> AudioFrame {
+        let hz = f64::from(self.sample_rate.hz());
+        let to_index = |time: Duration| {
+            (((time.saturating_sub(self.start)).as_secs_f64() * hz).round() as usize)
+                .min(self.samples.len())
+        };
+        let begin = to_index(start);
+        let finish = to_index(end).max(begin);
+        let samples: Vec<f32> = self
+            .samples
+            .iter()
+            .skip(begin)
+            .take(finish - begin)
+            .copied()
+            .collect();
+        let offset = start.max(self.start);
+        AudioFrame::new(samples, self.sample_rate, offset)
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.dropped = 0;
+    }
+}
+
+/// Turns a stream of (audio, VAD frames) into STT work items.
+#[derive(Debug)]
+pub struct SpeechStream {
+    config: StreamConfig,
+    segmenter: SpeechSegmenter,
+    buffer: SegmentBuffer,
+    /// id of the open segment, once a run started.
+    active: Option<SegmentId>,
+    next_segment: u64,
+    last_partial_at: Duration,
+    stats: StreamStats,
+}
+
+impl SpeechStream {
+    pub fn new(config: StreamConfig) -> Self {
+        let vad = config.vad.sanitized();
+        Self {
+            config: StreamConfig { vad, ..config },
+            segmenter: SpeechSegmenter::new(
+                vad,
+                crate::vad::STT_FRAME_SAMPLES,
+                crate::vad::STT_SAMPLE_RATE,
+            ),
+            buffer: SegmentBuffer::new(SampleRate::STT_INPUT, config.max_buffer),
+            active: None,
+            next_segment: 1,
+            last_partial_at: Duration::ZERO,
+            stats: StreamStats::default(),
+        }
+    }
+
+    pub fn stats(&self) -> StreamStats {
+        self.stats
+    }
+
+    pub fn in_speech(&self) -> bool {
+        self.segmenter.in_speech()
+    }
+
+    pub fn active_segment(&self) -> Option<SegmentId> {
+        self.active
+    }
+
+    /// Feed one audio frame together with the VAD decisions that cover it.
+    ///
+    /// `frames` may be empty while the VAD still buffers audio; the audio is
+    /// retained either way so a later final window includes it.
+    pub fn push(&mut self, audio: &AudioFrame, frames: &[VadFrame]) -> Vec<SpeechUpdate> {
+        let mut updates = Vec::new();
+        if !self.buffer.push(audio) {
+            return updates;
+        }
+        for frame in frames {
+            if let Some(run) = self.segmenter.push(frame.probability) {
+                updates.extend(self.close_run(run));
+            }
+            self.maybe_partial(&mut updates);
+        }
+        updates
+    }
+
+    /// Flush the open speech run (e.g. when capture stops).
+    pub fn finish(&mut self) -> Vec<SpeechUpdate> {
+        let mut updates = Vec::new();
+        if let Some(run) = self.segmenter.finish() {
+            updates.extend(self.close_run(run));
+        }
+        self.active = None;
+        updates
+    }
+
+    fn close_run(&mut self, run: SpeechRun) -> Option<SpeechUpdate> {
+        let segment_id = self.active.take()?;
+        self.stats.finals += 1;
+        let audio = self.buffer.slice(run.start, run.end);
+        self.buffer.clear();
+        if audio.is_empty() {
+            return None;
+        }
+        Some(SpeechUpdate {
+            segment_id,
+            kind: SpeechSegmentKind::Final,
+            audio,
+            speech_start: run.start,
+            speech_end: run.end,
+            cut: run.cut,
+        })
+    }
+
+    fn maybe_partial(&mut self, updates: &mut Vec<SpeechUpdate>) {
+        if !self.segmenter.in_speech() {
+            return;
+        }
+        let now = self.segmenter.position();
+        if self.active.is_none() {
+            let id = SegmentId::new(self.next_segment);
+            self.next_segment += 1;
+            self.active = Some(id);
+            self.last_partial_at = Duration::ZERO;
+            self.stats.segments += 1;
+        }
+        if now.saturating_sub(self.last_partial_at) < self.config.partial_interval {
+            return;
+        }
+        self.last_partial_at = now;
+        let Some(segment_id) = self.active else {
+            return;
+        };
+        let start = self.buffer.start();
+        let end = self.buffer.end();
+        let window_start = end
+            .saturating_sub(self.config.max_partial_window)
+            .max(start);
+        let audio = self.buffer.slice(window_start, end);
+        if audio.is_empty() {
+            return;
+        }
+        self.stats.partials += 1;
+        updates.push(SpeechUpdate {
+            segment_id,
+            kind: SpeechSegmentKind::Partial,
+            audio,
+            speech_start: start,
+            speech_end: end,
+            cut: false,
+        });
+    }
+}
+
+/// Builds ordered subtitle events for one session.
+///
+/// Revisions increase monotonically per segment; a Final supersedes every
+/// provisional event of its segment, and the embedded [`SegmentTracker`]
+/// refuses stale or post-final updates.
+#[derive(Debug)]
+pub struct SubtitleAssembler {
+    session_id: SessionId,
+    tracker: SegmentTracker,
+    revisions: HashMap<SegmentId, Revision>,
+    /// Last finalized source text per segment (for the UI history).
+    finals: Vec<(SegmentId, String)>,
+}
+
+impl SubtitleAssembler {
+    pub fn new(session_id: SessionId) -> Self {
+        Self {
+            tracker: SegmentTracker::new(session_id.clone()),
+            session_id,
+            revisions: HashMap::new(),
+            finals: Vec::new(),
+        }
+    }
+
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
+    }
+
+    pub fn finalized_count(&self) -> usize {
+        self.finals.len()
+    }
+
+    fn next_revision(&mut self, segment_id: SegmentId) -> Revision {
+        let revision = self
+            .revisions
+            .get(&segment_id)
+            .map_or(Revision::INITIAL, |last| last.next());
+        self.revisions.insert(segment_id, revision);
+        revision
+    }
+
+    /// Build a provisional event from a partial transcript.
+    ///
+    /// `translated` is the Vietnamese text; until the translation engine is
+    /// wired the runtime passes the source text through unchanged.
+    pub fn instant(
+        &mut self,
+        update: &SpeechUpdate,
+        language: Option<Language>,
+        original: &str,
+        translated: &str,
+    ) -> Option<SubtitleEvent> {
+        if update.kind != SpeechSegmentKind::Partial {
+            return None;
+        }
+        let revision = self.next_revision(update.segment_id);
+        let event = SubtitleEvent::instant(
+            self.session_id.clone(),
+            update.segment_id,
+            revision,
+            update.speech_start,
+            update.speech_end,
+            language,
+            original,
+            translated,
+        );
+        self.tracker.apply(&event).is_accepted().then_some(event)
+    }
+
+    /// Build the final event for a closed segment.
+    pub fn final_(
+        &mut self,
+        update: &SpeechUpdate,
+        language: Option<Language>,
+        original: &str,
+        translated: &str,
+    ) -> Option<SubtitleEvent> {
+        if update.kind != SpeechSegmentKind::Final {
+            return None;
+        }
+        let revision = self.next_revision(update.segment_id);
+        let event = SubtitleEvent::final_(
+            self.session_id.clone(),
+            update.segment_id,
+            revision,
+            update.speech_start,
+            update.speech_end,
+            language,
+            original,
+            translated,
+        );
+        if self.tracker.apply(&event).is_accepted() {
+            self.finals.push((update.segment_id, original.to_owned()));
+            Some(event)
+        } else {
+            None
+        }
+    }
+
+    /// True once the segment has a final event.
+    pub fn is_finalized(&self, segment_id: SegmentId) -> bool {
+        self.tracker.is_finalized(segment_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frames(count: usize, amplitude: f32) -> Vec<f32> {
+        (0..count)
+            .map(|i| (i as f32 * 0.1).sin() * amplitude)
+            .collect()
+    }
+
+    fn speech_frame(index: u64) -> AudioFrame {
+        AudioFrame::new(
+            frames(crate::vad::STT_FRAME_SAMPLES, 0.4),
+            SampleRate::STT_INPUT,
+            Duration::from_secs_f64(index as f64 * 0.032),
+        )
+    }
+
+    fn high() -> VadFrame {
+        VadFrame {
+            probability: 0.95,
+            in_speech: true,
+        }
+    }
+
+    fn low() -> VadFrame {
+        VadFrame {
+            probability: 0.05,
+            in_speech: false,
+        }
+    }
+
+    #[test]
+    fn silence_produces_no_work() {
+        let mut stream = SpeechStream::new(StreamConfig::default());
+        for index in 0..50 {
+            let updates = stream.push(&speech_frame(index), &[low()]);
+            assert!(updates.is_empty());
+        }
+        assert!(stream.finish().is_empty());
+        assert_eq!(stream.stats().segments, 0);
+    }
+
+    #[test]
+    fn speech_produces_partials_then_one_final_with_the_same_id() {
+        let mut stream = SpeechStream::new(StreamConfig::default());
+        let mut updates = Vec::new();
+        let mut index = 0;
+        for _ in 0..40 {
+            updates.extend(stream.push(&speech_frame(index), &[high()]));
+            index += 1;
+        }
+        for _ in 0..12 {
+            updates.extend(stream.push(&speech_frame(index), &[low()]));
+            index += 1;
+        }
+        let partials: Vec<_> = updates
+            .iter()
+            .filter(|u| u.kind == SpeechSegmentKind::Partial)
+            .collect();
+        let finals: Vec<_> = updates
+            .iter()
+            .filter(|u| u.kind == SpeechSegmentKind::Final)
+            .collect();
+        assert!(!partials.is_empty(), "partials are produced during speech");
+        assert_eq!(finals.len(), 1);
+        assert!(partials
+            .iter()
+            .all(|p| p.segment_id == finals[0].segment_id));
+        assert!(finals[0].speech_end >= finals[0].speech_start);
+    }
+
+    #[test]
+    fn buffer_overflow_drops_oldest_and_keeps_timestamps() {
+        let mut buffer = SegmentBuffer::new(SampleRate::STT_INPUT, Duration::from_millis(100));
+        for index in 0..10 {
+            let frame = AudioFrame::new(
+                vec![0.1; 1_600],
+                SampleRate::STT_INPUT,
+                Duration::from_millis(index * 100),
+            );
+            assert!(buffer.push(&frame));
+        }
+        assert_eq!(buffer.dropped(), 14_400);
+        assert_eq!(buffer.start(), Duration::from_millis(900));
+        assert_eq!(buffer.end(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn non_contiguous_audio_is_rejected() {
+        let mut buffer = SegmentBuffer::new(SampleRate::STT_INPUT, Duration::from_secs(1));
+        let first = AudioFrame::new(vec![0.1; 160], SampleRate::STT_INPUT, Duration::ZERO);
+        assert!(buffer.push(&first));
+        let gap = AudioFrame::new(
+            vec![0.1; 160],
+            SampleRate::STT_INPUT,
+            Duration::from_millis(500),
+        );
+        assert!(!buffer.push(&gap));
+    }
+
+    fn update(kind: SpeechSegmentKind, id: u64) -> SpeechUpdate {
+        SpeechUpdate {
+            segment_id: SegmentId::new(id),
+            kind,
+            audio: AudioFrame::new(vec![0.1; 160], SampleRate::STT_INPUT, Duration::ZERO),
+            speech_start: Duration::ZERO,
+            speech_end: Duration::from_millis(800),
+            cut: false,
+        }
+    }
+
+    #[test]
+    fn revisions_increase_and_final_blocks_later_partials() {
+        let mut assembler = SubtitleAssembler::new(SessionId::new("s1"));
+        let partial = update(SpeechSegmentKind::Partial, 1);
+        let first = assembler
+            .instant(&partial, None, "hello", "hello")
+            .expect("p1");
+        let second = assembler
+            .instant(&partial, None, "hello wor", "hello wor")
+            .expect("p2");
+        assert!(second.revision > first.revision);
+
+        let final_ = update(SpeechSegmentKind::Final, 1);
+        let done = assembler
+            .final_(&final_, None, "hello world", "hello world")
+            .expect("final");
+        assert!(done.revision > second.revision);
+        assert!(assembler.is_finalized(SegmentId::new(1)));
+        assert_eq!(assembler.finalized_count(), 1);
+
+        // A late partial for the same segment is rejected.
+        assert!(assembler
+            .instant(&partial, None, "stale", "stale")
+            .is_none());
+    }
+
+    #[test]
+    fn final_is_never_built_from_a_partial_update() {
+        let mut assembler = SubtitleAssembler::new(SessionId::new("s1"));
+        let partial = update(SpeechSegmentKind::Partial, 1);
+        assert!(assembler.final_(&partial, None, "x", "x").is_none());
+        let final_ = update(SpeechSegmentKind::Final, 1);
+        assert!(assembler.instant(&final_, None, "x", "x").is_none());
+    }
+}

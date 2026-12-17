@@ -25,15 +25,37 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  rust:
-    name: Rust / macOS
-    runs-on: macos-latest
+  # ==========================================================
+  # Rust Cross-Platform CI
+  # macOS + Linux + Windows
+  # ==========================================================
 
-    timeout-minutes: 30
+  rust:
+    name: Rust / ${{ matrix.platform.name }}
+
+    runs-on: ${{ matrix.platform.runner }}
+
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+
+      matrix:
+        platform:
+          - name: macOS
+            runner: macos-latest
+
+          - name: Linux
+            runner: ubuntu-latest
+
+          - name: Windows
+            runner: windows-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -43,29 +65,43 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
 
-      - name: Format
+      # ort-sys 2.0.0-rc.12 copies ONNX Runtime DLLs next to its build output
+      # (`target/<profile>/build`, plus `build/examples` and `build/deps`) during
+      # its build script, but those subdirectories don't exist on a fresh
+      # Windows checkout and the copy panics with "cannot find the path".
+      # Pre-create them (newer ort releases fix the build script itself;
+      # silero 0.7 pins the older API, so we stay on rc.12).
+      - name: Prepare ONNX Runtime DLL directories
+        if: matrix.platform.name == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p target/debug/build/examples target/debug/build/deps
+          mkdir -p target/debug/examples target/debug/deps
+
+      - name: Check formatting
+        if: matrix.platform.name == 'Linux'
         run: cargo fmt --all -- --check
 
-      - name: Check
+      - name: Check workspace
         run: cargo check --workspace --locked
 
       - name: Clippy
-        run: |
-          cargo clippy \
-            --workspace \
-            --all-targets \
-            --locked \
-            -- \
-            -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Unit Tests
+      - name: Unit tests
         run: cargo test --workspace --locked
+
+  # ==========================================================
+  # Browser Extension CI
+  # Chrome / Edge Manifest V3
+  # ==========================================================
 
   extension:
     name: Browser Extension
+
     runs-on: ubuntu-latest
 
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     defaults:
       run:
@@ -74,6 +110,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -82,22 +120,45 @@ jobs:
           cache: npm
           cache-dependency-path: extension/package-lock.json
 
-      - name: Install Dependencies
+      - name: Install dependencies
         run: npm ci
 
-      - name: Type Check
+      - name: TypeScript typecheck
         run: npm run typecheck
 
       - name: Lint
         run: npm run lint
 
-      - name: Unit Tests
+      - name: Unit tests
         run: npm test
 
-      - name: Build Extension
+      - name: Build extension
         run: npm run build
 
-      - name: Upload Extension Artifact
+      - name: Validate Manifest V3
+        shell: bash
+        run: |
+          test -f dist/manifest.json
+
+          node -e "
+            const fs = require('fs');
+
+            const manifest = JSON.parse(
+              fs.readFileSync('dist/manifest.json', 'utf8')
+            );
+
+            if (manifest.manifest_version !== 3) {
+              throw new Error('Expected Manifest V3');
+            }
+
+            if (!manifest.name || !manifest.version) {
+              throw new Error('Missing manifest metadata');
+            }
+
+            console.log('Manifest V3 validated');
+          "
+
+      - name: Upload extension artifact
         uses: actions/upload-artifact@v7
         with:
           name: browser-extension
@@ -105,8 +166,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # ==========================================================
+  # Aggregate CI Status
+  # All platforms + Extension must pass
+  # ==========================================================
+
   ci-success:
     name: CI Success
+
     runs-on: ubuntu-latest
 
     needs:
@@ -115,18 +182,27 @@ jobs:
 
     if: always()
 
+    timeout-minutes: 5
+
     steps:
-      - name: Check Results
+      - name: Verify required jobs
         env:
           RUST_RESULT: ${{ needs.rust.result }}
           EXTENSION_RESULT: ${{ needs.extension.result }}
+
+        shell: bash
         run: |
-          if [ "$RUST_RESULT" != "success" ]; then
+          echo "Rust matrix: $RUST_RESULT"
+          echo "Browser Extension: $EXTENSION_RESULT"
+
+          if [[ "$RUST_RESULT" != "success" ]]; then
+            echo "::error::Rust cross-platform CI failed"
             exit 1
           fi
 
-          if [ "$EXTENSION_RESULT" != "success" ]; then
+          if [[ "$EXTENSION_RESULT" != "success" ]]; then
+            echo "::error::Browser Extension CI failed"
             exit 1
           fi
 
-          echo "All CI checks passed."
+          echo "All required CI checks passed."

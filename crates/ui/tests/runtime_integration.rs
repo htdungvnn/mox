@@ -1,0 +1,246 @@
+//! Runtime integration: session + bridge + synthetic subtitle delivery.
+//!
+//! These tests use the real loopback bridge and a real WebSocket client that
+//! speaks the same protocol as the browser extension. They never claim audio
+//! capture succeeded; capture-specific behavior is covered in
+//! `mox-platform-macos`.
+
+use std::{
+    net::TcpStream,
+    thread,
+    time::{Duration, Instant},
+};
+
+use mox_core::session::{BrowserConnectionStatus, EngineStatus};
+use mox_local_bridge::{
+    protocol::{parse_server_message, ClientHello, ClientToServer, ServerToClient},
+    BridgeConfig, BridgeServer, PairingSecret,
+};
+use mox_ui::Runtime;
+use tungstenite::{client::IntoClientRequest, Message, WebSocket};
+
+type Client = WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+
+fn connect(address: &str) -> Client {
+    let url = address.replace("ws://", "");
+    let request = format!("ws://{url}/").into_client_request().unwrap();
+    let (client, _) = tungstenite::connect(request).expect("connect");
+    client
+}
+
+fn read_json(client: &mut Client) -> Option<ServerToClient> {
+    loop {
+        match client.read() {
+            Ok(Message::Text(text)) => return parse_server_message(text.as_bytes()).ok(),
+            Ok(Message::Close(_)) | Err(_) => return None,
+            Ok(_) => continue,
+        }
+    }
+}
+
+fn hello(code: &str) -> String {
+    serde_json::to_string(&ClientToServer::Hello(ClientHello {
+        protocol_version: mox_core::PROTOCOL_VERSION,
+        pairing_code: code.to_owned(),
+        client_name: "extension-simulator".to_owned(),
+        origin: Some("chrome-extension://test".to_owned()),
+    }))
+    .unwrap()
+}
+
+fn wait_for(condition: impl Fn() -> bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+fn pair(client: &mut Client, code: &str) {
+    client.send(Message::text(hello(code))).expect("hello");
+    let _hello = read_json(client).expect("server hello");
+    let paired = read_json(client).expect("paired");
+    assert!(matches!(paired, ServerToClient::Paired { .. }));
+}
+
+#[test]
+fn start_opens_bridge_and_stop_releases_it() {
+    let mut runtime = Runtime::new().with_bridge_port(0);
+    assert_eq!(runtime.engine_status(), EngineStatus::Idle);
+
+    runtime.start().expect("start");
+    assert_eq!(runtime.engine_status(), EngineStatus::Running);
+    let code = runtime.pairing_code().expect("pairing code exists");
+    assert!(code.starts_with("MOX-"));
+    assert!(runtime.bridge_address().starts_with("ws://127.0.0.1:"));
+
+    runtime.stop();
+    assert_eq!(runtime.engine_status(), EngineStatus::Idle);
+    assert!(runtime.pairing_code().is_none());
+    assert_eq!(
+        runtime.browser_status(),
+        BrowserConnectionStatus::Disconnected
+    );
+}
+
+#[test]
+fn pause_and_resume_follow_session_state() {
+    let mut runtime = Runtime::new().with_bridge_port(0);
+    runtime.start().expect("start");
+    runtime.pause().expect("pause");
+    assert_eq!(runtime.engine_status(), EngineStatus::Paused);
+    // Resume re-attempts real capture; on a headless/permissionless host that
+    // may fail honestly. The session itself must return to Running.
+    let _ = runtime.resume();
+    assert_eq!(runtime.engine_status(), EngineStatus::Running);
+    runtime.stop();
+}
+
+#[test]
+fn synthetic_instant_and_final_events_reach_the_extension() {
+    let mut runtime = Runtime::new().with_bridge_port(0);
+    runtime.start().expect("start");
+    let code = runtime.pairing_code().expect("pairing code");
+    let address = runtime.bridge_address().to_owned();
+
+    let mut client = connect(&address);
+    pair(&mut client, &code);
+
+    let published = runtime.publish_synthetic("hello world").expect("publish");
+    assert_eq!(published, 2, "both Instant and Final are queued");
+
+    let first = read_json(&mut client).expect("instant event");
+    let second = read_json(&mut client).expect("final event");
+    match (first, second) {
+        (ServerToClient::Subtitle(instant), ServerToClient::Subtitle(final_)) => {
+            assert_eq!(instant.stage, mox_core::SubtitleStage::Instant);
+            assert_eq!(instant.state, mox_core::SubtitleState::Provisional);
+            assert_eq!(final_.stage, mox_core::SubtitleStage::Final);
+            assert_eq!(final_.state, mox_core::SubtitleState::Finalized);
+            assert_eq!(instant.segment_id, final_.segment_id);
+            assert!(final_.revision > instant.revision);
+            assert_eq!(instant.original, "hello world");
+        }
+        other => panic!("expected subtitle pair, got {other:?}"),
+    }
+    runtime.stop();
+}
+
+#[test]
+fn extension_reconnects_and_receives_later_events() {
+    let mut runtime = Runtime::new().with_bridge_port(0);
+    runtime.start().expect("start");
+    let code = runtime.pairing_code().expect("pairing code");
+    let address = runtime.bridge_address().to_owned();
+
+    // First connection pairs, receives one event, then drops.
+    let mut first = connect(&address);
+    pair(&mut first, &code);
+    runtime.publish_synthetic("first").expect("publish");
+    assert!(read_json(&mut first).is_some());
+    drop(first);
+
+    // Extension retries: a second connection pairs again and gets new events.
+    let mut second = connect(&address);
+    pair(&mut second, &code);
+    runtime.publish_synthetic("second").expect("publish");
+    let event = read_json(&mut second).expect("event after reconnect");
+    assert!(matches!(event, ServerToClient::Subtitle(_)));
+    runtime.stop();
+}
+
+#[test]
+fn invalid_pairing_code_gets_no_subtitles() {
+    let mut runtime = Runtime::new().with_bridge_port(0);
+    runtime.start().expect("start");
+    let address = runtime.bridge_address().to_owned();
+
+    let mut client = connect(&address);
+    client
+        .send(Message::text(hello("MOX-0000")))
+        .expect("hello");
+    let _hello = read_json(&mut client).expect("server hello");
+    let rejected = read_json(&mut client).expect("rejection");
+    assert!(matches!(rejected, ServerToClient::PairingRejected { .. }));
+
+    // Publishing to nobody must not panic or block.
+    runtime
+        .publish_synthetic("nobody listens")
+        .expect("publish");
+    assert!(
+        !matches!(read_json(&mut client), Some(ServerToClient::Subtitle(_))),
+        "rejected clients never receive subtitles"
+    );
+    runtime.stop();
+}
+
+#[test]
+fn synthetic_events_without_a_session_are_refused() {
+    let mut runtime = Runtime::new().with_bridge_port(0);
+    assert!(runtime.publish_synthetic("no session").is_err());
+}
+
+#[test]
+fn browser_status_tracks_the_paired_client() {
+    let mut runtime = Runtime::new().with_bridge_port(0);
+    runtime.start().expect("start");
+    let code = runtime.pairing_code().expect("pairing code");
+    let address = runtime.bridge_address().to_owned();
+    assert_eq!(
+        runtime.browser_status(),
+        BrowserConnectionStatus::Disconnected
+    );
+
+    let mut client = connect(&address);
+    pair(&mut client, &code);
+    assert!(
+        wait_for(
+            || runtime.browser_status() == BrowserConnectionStatus::Connected,
+            Duration::from_secs(2)
+        ),
+        "paired client should mark the extension connected, got {:?}",
+        runtime.browser_status()
+    );
+    drop(client);
+    assert!(wait_for(
+        || runtime.browser_status() == BrowserConnectionStatus::Disconnected,
+        Duration::from_secs(2)
+    ));
+    runtime.stop();
+}
+
+#[test]
+fn standalone_bridge_can_be_shared_across_threads() {
+    // Documents that BridgeServer is Send: the runtime owns it on the GPUI
+    // thread while workers use cloned publishers.
+    let mut server = BridgeServer::new(
+        BridgeConfig {
+            port: 0,
+            ..BridgeConfig::default()
+        },
+        PairingSecret::for_test("MOX-SHRD"),
+    );
+    server.start().expect("start");
+    let publisher = server.publisher();
+    let handle = thread::spawn(move || {
+        for i in 0..3 {
+            publisher.publish(SubtitleEvent::instant(
+                mox_core::ids::SessionId::new("s"),
+                mox_core::ids::SegmentId::new(i),
+                mox_core::ids::Revision::INITIAL,
+                Duration::ZERO,
+                Duration::from_millis(10),
+                None,
+                "x",
+                "y",
+            ));
+        }
+    });
+    handle.join().expect("publisher thread");
+    let _ = server.stop();
+}
+
+use mox_core::SubtitleEvent;

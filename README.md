@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="images/mox_logo.jpg" alt="MOX logo" width="160" />
+</p>
+
 # MOX
 
 Offline, real-time AI subtitle translation for online videos.
