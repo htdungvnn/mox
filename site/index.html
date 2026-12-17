@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#080c0d" />
+    <meta
+      name="description"
+      content="Mox is an open-source, native system cleaner and disk analyzer built with Rust and GPUI. Designed for speed, transparency, and safe cleanup."
+    />
+    <title>Mox — See your space. Take it back.</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #080c0d;
+        --surface: #11191a;
+        --surface2: #152122;
+        --border: #283738;
+        --text: #f2f8f5;
+        --muted: #9cadaa;
+        --green: #7ff0bd;
+        --teal: #47c6bb;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        scroll-behavior: smooth;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font:
+          16px/1.6 -apple-system,
+          BlinkMacSystemFont,
+          "Segoe UI",
+          sans-serif;
+      }
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+      a:focus-visible,
+      button:focus-visible {
+        outline: 3px solid var(--green);
+        outline-offset: 4px;
+      }
+      .wrap {
+        width: min(1160px, calc(100% - 40px));
+        margin: auto;
+      }
+      .nav {
+        height: 78px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        border-bottom: 1px solid #23302f;
+      }
+      .brand {
+        display: flex;
+        gap: 11px;
+        align-items: center;
+        font-weight: 800;
+        font-size: 24px;
+        letter-spacing: -1.4px;
+      }
+      .mark {
+        display: grid;
+        place-items: center;
+        width: 36px;
+        height: 36px;
+        border: 1px solid #529982;
+        border-radius: 11px;
+        background: #123126;
+        color: var(--green);
+        font-size: 22px;
+      }
+      .links {
+        display: flex;
+        align-items: center;
+        gap: 30px;
+        color: #b7c6c1;
+        font-size: 14px;
+      }
+      .links a:hover,
+      .footer a:hover {
+        color: var(--green);
+      }
+      .pill {
+        border: 1px solid #3a554c;
+        border-radius: 999px;
+        padding: 9px 17px;
+        color: var(--green) !important;
+      }
+      .hero {
+        padding: 86px 0 50px;
+        text-align: center;
+      }
+      .eyebrow {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        border: 1px solid #365449;
+        background: #10231c;
+        padding: 7px 14px;
+        border-radius: 100px;
+        color: var(--green);
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 1.6px;
+        text-transform: uppercase;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        background: var(--green);
+        border-radius: 50%;
+        box-shadow: 0 0 14px var(--green);
+      }
+      h1 {
+        font-size: clamp(48px, 7.5vw, 100px);
+        letter-spacing: -0.075em;
+        line-height: 1.04;
+        margin: 27px auto 22px;
+        max-width: 1050px;
+      }
+      h1 span {
+        background: linear-gradient(110deg, #a4ffd4, #49c5bc);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+      }
+      .sub {
+        color: var(--muted);
+        font-size: clamp(17px, 2vw, 21px);
+        max-width: 680px;
+        margin: 0 auto 30px;
+      }
+      .buttons {
+        display: flex;
+        gap: 12px;
+        justify-content: center;
+        flex-wrap: wrap;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 9px;
+        padding: 13px 22px;
+        border-radius: 12px;
+        font-weight: 700;
+        font-size: 14px;
+        transition: transform 0.15s;
+      }
+      .btn:hover {
+        transform: translateY(-2px);
+      }
+      .primary {
+        background: var(--green);
+        color: #06251a;
+      }
+      .secondary {
+        border: 1px solid #3b4a48;
+        background: #141c1d;
+      }
+      .note {
+        margin: 18px 0 0;
+        color: #83928e;
+        font-size: 13px;
+      }
+      .visual {
+        position: relative;
+        margin: 56px auto 0;
+        max-width: 1060px;
+        border-radius: 22px;
+        border: 1px solid #34514b;
+        overflow: hidden;
+        background: #08110f;
+        box-shadow: 0 20px 100px #00bd8930;
+      }
+      .visual img {
+        display: block;
+        width: 100%;
+        height: 390px;
+        object-fit: cover;
+        object-position: center;
+      }
+      .visual:after {
+        content: "Concept artwork · not an app screenshot";
+        position: absolute;
+        bottom: 16px;
+        right: 18px;
+        font-size: 11px;
+        color: #d1eee1;
+        background: #07130fcc;
+        border: 1px solid #416358;
+        padding: 5px 10px;
+        border-radius: 20px;
+      }
+      .section {
+        padding: 98px 0;
+      }
+      .kicker {
+        color: var(--green);
+        font-size: 12px;
+        font-weight: 800;
+        letter-spacing: 2px;
+        text-transform: uppercase;
+      }
+      .section h2 {
+        font-size: clamp(34px, 4.6vw, 57px);
+        line-height: 1.12;
+        letter-spacing: -0.05em;
+        margin: 12px 0 16px;
+      }
+      .section-intro {
+        max-width: 630px;
+        color: var(--muted);
+        font-size: 18px;
+        margin: 0 0 34px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 16px;
+      }
+      .card {
+        padding: 30px;
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        background: linear-gradient(145deg, #152020, #0e1516);
+        min-height: 236px;
+      }
+      .icon {
+        font-size: 24px;
+        color: var(--green);
+        margin-bottom: 26px;
+      }
+      .card h3 {
+        font-size: 21px;
+        letter-spacing: -0.03em;
+        margin: 0 0 10px;
+      }
+      .card p {
+        color: var(--muted);
+        margin: 0;
+        font-size: 15px;
+      }
+      .band {
+        border-block: 1px solid #233532;
+        background: #0d1515;
+      }
+      .principles {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 60px;
+        align-items: center;
+      }
+      .list {
+        display: grid;
+        gap: 18px;
+      }
+      .item {
+        display: flex;
+        gap: 15px;
+      }
+      .check {
+        color: var(--green);
+        font-size: 20px;
+      }
+      .item strong {
+        display: block;
+      }
+      .item p {
+        color: var(--muted);
+        margin: 2px 0;
+      }
+      .codebox {
+        border: 1px solid #36534b;
+        border-radius: 18px;
+        background: #0a1112;
+        padding: 22px;
+        box-shadow: 0 20px 50px #0005;
+      }
+      .codebar {
+        display: flex;
+        gap: 7px;
+        padding-bottom: 18px;
+        border-bottom: 1px solid #23312e;
+      }
+      .codebar i {
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        background: #4b6760;
+      }
+      .codebar i:first-child {
+        background: #df816d;
+      }
+      .codebar i:nth-child(2) {
+        background: #dfbb65;
+      }
+      .codebar i:nth-child(3) {
+        background: #72c6a0;
+      }
+      .terminal {
+        font:
+          14px/2 ui-monospace,
+          SFMono-Regular,
+          Consolas,
+          monospace;
+        color: #a7bcb5;
+        white-space: pre-wrap;
+      }
+      .terminal b {
+        color: var(--green);
+        font-weight: 500;
+      }
+      .roadmap {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 16px;
+      }
+      .step {
+        border-top: 2px solid #3d6656;
+        padding: 20px 4px;
+      }
+      .step small {
+        color: var(--green);
+        font-weight: 700;
+        letter-spacing: 1px;
+      }
+      .step h3 {
+        font-size: 22px;
+        margin: 10px 0;
+      }
+      .step p {
+        color: var(--muted);
+        font-size: 15px;
+      }
+      .cta {
+        text-align: center;
+        padding: 95px 25px;
+        border: 1px solid #315447;
+        border-radius: 24px;
+        background: radial-gradient(ellipse at 50% 0%, #164233, #0d1716 65%);
+      }
+      .cta h2 {
+        font-size: clamp(35px, 5vw, 60px);
+        letter-spacing: -0.05em;
+        margin: 8px 0 14px;
+      }
+      .cta p {
+        color: var(--muted);
+        margin: 0 0 25px;
+      }
+      .footer {
+        display: flex;
+        justify-content: space-between;
+        gap: 20px;
+        flex-wrap: wrap;
+        border-top: 1px solid #263634;
+        padding: 30px 0;
+        color: #90a39d;
+        font-size: 13px;
+      }
+      .footer a {
+        margin-left: 20px;
+      }
+      @media (max-width: 760px) {
+        .links a:not(.pill) {
+          display: none;
+        }
+        .hero {
+          padding-top: 62px;
+        }
+        .visual img {
+          height: 260px;
+        }
+        .grid,
+        .roadmap,
+        .principles {
+          grid-template-columns: 1fr;
+        }
+        .principles {
+          gap: 30px;
+        }
+        .section {
+          padding: 65px 0;
+        }
+        .card {
+          min-height: auto;
+        }
+        .footer a {
+          margin-left: 12px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+        .btn {
+          transition: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="wrap nav">
+      <a class="brand" href="#top" aria-label="Mox home"
+        ><span class="mark">✦</span> mox<span style="color: #70dba9">.</span></a
+      >
+      <nav class="links" aria-label="Main navigation">
+        <a href="#features">Features</a><a href="#principles">Principles</a
+        ><a href="#roadmap">Roadmap</a
+        ><a class="pill" data-repo href="https://github.com/htdungvnn/mox"
+          >View on GitHub ↗</a
+        >
+      </nav>
+    </header>
+    <main id="top">
+      <section class="hero wrap">
+        <div class="eyebrow">
+          <span class="dot"></span> Open-source · In development
+        </div>
+        <h1>See your space.<br /><span>Take it back.</span></h1>
+        <p class="sub">
+          Meet Mox, a native system cleaner and disk analyzer built for clarity,
+          speed, and control. Know what takes up space before you decide what to
+          remove.
+        </p>
+        <div class="buttons">
+          <a
+            class="btn primary"
+            data-repo
+            href="https://github.com/htdungvnn/mox"
+            >Explore the project ↗</a
+          ><a class="btn secondary" href="#features">Discover Mox ↓</a>
+        </div>
+        <p class="note">
+          Rust + GPUI · Desktop-first · No release available yet
+        </p>
+        <div class="visual">
+          <img
+            src="assets/storage-art.png"
+            alt="Abstract green and teal concentric disk visualization inspired by storage analysis"
+          />
+        </div>
+      </section>
+      <section id="features" class="section wrap">
+        <div class="kicker">Designed with intention</div>
+        <h2>Less clutter.<br />More control.</h2>
+        <p class="section-intro">
+          Mox aims to make storage decisions understandable, without hiding what
+          is being removed.
+        </p>
+        <div class="grid">
+          <article class="card">
+            <div class="icon">◉</div>
+            <h3>Visual disk analysis</h3>
+            <p>
+              Explore where storage is used with a clear, navigable view of
+              files and folders.
+            </p>
+          </article>
+          <article class="card">
+            <div class="icon">◇</div>
+            <h3>Thoughtful cleanup</h3>
+            <p>
+              Review candidates before deletion. Safety and user confirmation
+              come first.
+            </p>
+          </article>
+          <article class="card">
+            <div class="icon">↗</div>
+            <h3>Native by design</h3>
+            <p>
+              Built with Rust and GPUI, with a focus on responsiveness and a
+              lightweight footprint.
+            </p>
+          </article>
+        </div>
+      </section>
+      <section id="principles" class="band">
+        <div class="section wrap principles">
+          <div>
+            <div class="kicker">Our principles</div>
+            <h2>Fast should never mean reckless.</h2>
+            <p class="section-intro">
+              Cleaning your machine is a high-trust task. Mox is being designed
+              to keep the user in charge.
+            </p>
+            <div class="list">
+              <div class="item">
+                <span class="check">✓</span>
+                <div>
+                  <strong>Transparent by default</strong>
+                  <p>See what is selected and why.</p>
+                </div>
+              </div>
+              <div class="item">
+                <span class="check">✓</span>
+                <div>
+                  <strong>Explicit confirmation</strong>
+                  <p>No surprise destructive actions.</p>
+                </div>
+              </div>
+              <div class="item">
+                <span class="check">✓</span>
+                <div>
+                  <strong>Open-source core</strong>
+                  <p>Inspectable code and community contributions.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="codebox" aria-label="Project principles">
+            <div class="codebar"><i></i><i></i><i></i></div>
+            <div class="terminal">
+              <b>// the Mox approach</b>
+
+              scan → understand review → choose confirm → clean
+
+              <b>✓</b> clarity before action <b>✓</b> native performance goals
+              <b>✓</b> user stays in control
+            </div>
+          </div>
+        </div>
+      </section>
+      <section id="roadmap" class="section wrap">
+        <div class="kicker">What's next</div>
+        <h2>Building in the open.</h2>
+        <p class="section-intro">
+          These are development priorities, not shipped features or promised
+          dates.
+        </p>
+        <div class="roadmap">
+          <div class="step">
+            <small>01 · FOUNDATION</small>
+            <h3>Native core</h3>
+            <p>
+              Rust workspace, GPUI shell, filesystem scanning architecture and
+              tests.
+            </p>
+          </div>
+          <div class="step">
+            <small>02 · EXPERIENCE</small>
+            <h3>Disk explorer</h3>
+            <p>Responsive visual analysis, safe review flows and cleaner UX.</p>
+          </div>
+          <div class="step">
+            <small>03 · POLISH</small>
+            <h3>Release readiness</h3>
+            <p>
+              Platform validation, performance benchmarks, packaging and
+              documentation.
+            </p>
+          </div>
+        </div>
+      </section>
+      <section class="wrap" style="padding-bottom: 95px">
+        <div class="cta">
+          <div class="kicker">Open source, from day one</div>
+          <h2>Help shape a cleaner future.</h2>
+          <p>Follow development, open an issue, or contribute on GitHub.</p>
+          <a
+            class="btn primary"
+            data-repo
+            href="https://github.com/htdungvnn/mox"
+            >Follow Mox on GitHub ↗</a
+          >
+        </div>
+      </section>
+    </main>
+    <footer class="wrap footer">
+      <span>© <span id="year"></span> Mox. Built with care.</span
+      ><span
+        ><a data-repo href="https://github.com/htdungvnn/mox">GitHub</a
+        ><a data-issues href="https://github.com/htdungvnn/mox/issues">Issues</a
+        ><a
+          data-license
+          href="https://github.com/htdungvnn/mox/blob/main/LICENSE"
+          >License</a
+        ></span
+      >
+    </footer>
+    <script>
+      document.getElementById("year").textContent = new Date().getFullYear();
+    </script>
+  </body>
+</html>
