@@ -40,7 +40,7 @@ impl Runtime {
             models_root = %self.models.storage_root().display(),
             installed_models = self.models.list().len(),
             capture_api = %format!("{}/{}", system.name(), microphone.name()),
-            stt_backend = mox_stt::PlaceholderSttEngine::default().backend().name(),
+            stt_backend = mox_stt::LocalSttEngine::new().backend().name(),
             bridge_port = mox_local_bridge::DEFAULT_PORT,
             queue_capacity = self.coordinator.capacity(),
             final_context_capacity = self.final_context.len(),
@@ -53,6 +53,10 @@ fn main() {
     let runtime = Runtime::initialize();
     runtime.log_summary();
     let model = SetupWindowModel::default();
+    let ui_runtime = mox_ui::Runtime::new()
+        .with_model_root(default_model_root())
+        .with_recognition_language(mox_core::RecognitionLanguage::Auto.hint());
+    let setup = SetupWindow::new(model).with_runtime(ui_runtime);
 
     application().run(move |cx: &mut App| {
         // Keep services alive for the lifetime of the event loop.
@@ -67,7 +71,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            move |_window, cx| cx.new(|_| SetupWindow::new(model)),
+            move |_window, cx| cx.new(|_| setup),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

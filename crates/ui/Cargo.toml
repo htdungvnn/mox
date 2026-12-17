@@ -11,6 +11,7 @@ authors.workspace = true
 mox-core.workspace = true
 mox-local-bridge.workspace = true
 mox-platform-macos.workspace = true
+mox-stt.workspace = true
 gpui.workspace = true
 thiserror.workspace = true
 

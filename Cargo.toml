@@ -41,6 +41,11 @@ tungstenite = "0.30"
 sha1 = "0.10"
 base64 = "0.22"
 
+# Speech recognition and voice activity detection (only used by stt)
+whisper-rs = "0.16"
+silero = { version = "0.7", default-features = false, features = ["bundled"] }
+ort = "=2.0.0-rc.12"
+
 # macOS native capture (only used by platform-macos)
 screencapturekit = "12"
 coreaudio-rs = "0.14"

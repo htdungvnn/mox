@@ -13,10 +13,12 @@ pub mod history;
 pub mod ids;
 pub mod language;
 pub mod models;
+pub mod pipeline;
 pub mod session;
 pub mod speech;
 pub mod subtitle;
 pub mod translation;
+pub mod vad;
 
 pub use audio::{AudioDeviceInfo, AudioFrame, AudioSource, SampleRate};
 pub use config::{
@@ -31,6 +33,9 @@ pub use history::{FinalTranscriptEntry, TranscriptHistory};
 pub use ids::{ModelId, Revision, SegmentId, SessionId};
 pub use language::{Language, RecognitionLanguage};
 pub use models::{format_size, ModelDescriptor, ModelFormat, ModelRole};
+pub use pipeline::{
+    SegmentBuffer, SpeechStream, SpeechUpdate, StreamConfig, StreamStats, SubtitleAssembler,
+};
 pub use session::{
     BrowserConnectionStatus, EngineStatus, SessionTransitionError, TranslationSession,
 };
@@ -39,3 +44,4 @@ pub use subtitle::{
     ApplyOutcome, SegmentTracker, SubtitleEvent, SubtitleStage, SubtitleState, PROTOCOL_VERSION,
 };
 pub use translation::{TranslationContext, TranslationOutput, TranslationRequest};
+pub use vad::{SpeechRun, SpeechSegmenter, VadConfig, VadFrame};

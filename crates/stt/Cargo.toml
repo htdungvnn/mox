@@ -10,6 +10,9 @@ authors.workspace = true
 [dependencies]
 mox-core.workspace = true
 thiserror.workspace = true
+whisper-rs.workspace = true
+silero.workspace = true
+ort.workspace = true
 
 [lints]
 workspace = true

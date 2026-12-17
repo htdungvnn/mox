@@ -1,34 +1,79 @@
-//! Application runtime: owns the session, the loopback bridge, and audio
-//! capture, and keeps the GPUI view in sync.
+//! Application runtime: owns the session, the loopback bridge, audio
+//! capture, and the speech recognition pipeline, and keeps the GPUI view in
+//! sync.
 //!
 //! ```text
-//! AudioCapture -> SessionController -> LocalBridge -> Browser Extension
-//!                       ^
-//!                       |
-//!                  GPUI controls (Start/Pause/Resume/Stop)
+//! AudioCapture -> SpeechWorker (Silero VAD -> segmenter -> whisper.cpp)
+//!                      |  subtitle events
+//!                      v
+//!              LocalBridge -> Browser Extension
+//!                      ^
+//!              GPUI controls (Start/Pause/Resume/Stop)
 //! ```
 //!
-//! The runtime is deliberately independent of GPUI so it can be driven from
-//! integration tests. [`crate::setup_window`] renders a snapshot of it.
+//! Threading: the capture worker hands 16 kHz frames to the speech worker
+//! through a bounded channel (dropping, never blocking). The speech worker
+//! runs VAD and whisper off the GPUI thread and publishes subtitle events.
+//! The runtime itself is independent of GPUI so integration tests can drive
+//! it; [`crate::setup_window`] renders a snapshot of it.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc,
     },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use mox_core::{
     ids::{Revision, SegmentId, SessionId},
+    pipeline::{SpeechStream, SpeechUpdate, StreamConfig, SubtitleAssembler},
     session::{BrowserConnectionStatus, EngineStatus, TranslationSession},
-    AudioFrame, AudioFrameSink, AudioSource, Language, SubtitleEvent,
+    speech::SpeechSegmentKind,
+    AudioFrame, AudioFrameSink, AudioSource, Language, SampleRate, SttError, SubtitleEvent,
+    VadFrame,
 };
 use mox_local_bridge::{BridgeConfig, BridgePublisher, BridgeServer, BridgeStatus, PairingSecret};
 use mox_platform_macos::{
     backend_for, start_capture, ActiveCapture, BackendAvailability, CaptureStatsSnapshot,
+    LinearResampler,
 };
+use mox_stt::{SileroVad, WhisperEngine};
+
+/// Capacity of the capture -> speech worker queue, in 16 kHz frames.
+const SPEECH_QUEUE_CAPACITY: usize = 64;
+
+/// How often the worker tries to service queued audio while idle.
+const WORKER_POLL: Duration = Duration::from_millis(50);
+
+/// Coarse state of the speech pipeline, rendered by the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SttState {
+    /// No model loaded and no worker running.
+    Idle,
+    /// A worker is starting or VAD has not seen speech yet.
+    Listening,
+    /// VAD currently reports speech.
+    Speech,
+    /// whisper.cpp is decoding.
+    Transcribing,
+    /// The worker stopped after an error.
+    Failed,
+}
+
+impl SttState {
+    pub fn label(self) -> &'static str {
+        match self {
+            SttState::Idle => "Idle",
+            SttState::Listening => "Listening",
+            SttState::Speech => "Speech Detected",
+            SttState::Transcribing => "Transcribing",
+            SttState::Failed => "STT Failed",
+        }
+    }
+}
 
 /// What the runtime is currently doing with the audio pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +91,9 @@ pub struct RuntimeMetrics {
     pub audio_frames: u64,
     pub audio_frames_dropped: u64,
     pub subtitles_published: u64,
+    pub speech_segments: u64,
+    pub partials: u64,
+    pub finals: u64,
 }
 
 /// Snapshot of everything the Setup window renders.
@@ -62,6 +110,10 @@ pub struct RuntimeSnapshot {
     pub metrics: RuntimeMetrics,
     pub last_subtitle: Option<String>,
     pub last_error: Option<String>,
+    pub stt: SttState,
+    pub vad_active: bool,
+    pub stt_model: Option<String>,
+    pub stt_model_loaded: bool,
 }
 
 /// Errors from runtime control operations.
@@ -73,27 +125,20 @@ pub enum RuntimeError {
     Session(String),
     #[error("audio capture failed: {0}")]
     Capture(String),
+    #[error("speech recognition failed: {0}")]
+    Stt(String),
     #[error("no session is active")]
     NoSession,
 }
 
-/// Receives capture frames and turns them into subtitle events.
-///
-/// Phase 2 has no STT yet, so the pipeline forwards frames as synthetic
-/// subtitle events whose text describes the audio activity. The mode is always
-/// reported honestly through [`PipelineMode`].
-struct PipelineSink {
-    publisher: BridgePublisher,
-    session_id: SessionId,
-    segment: Arc<AtomicU64>,
-    metrics: Arc<Metrics>,
-    level: Arc<Level>,
-}
-
+/// Shared state written by the speech worker and read by the UI.
 #[derive(Debug, Default)]
 struct Metrics {
     audio_frames: AtomicU64,
     subtitles: AtomicU64,
+    partials: AtomicU64,
+    finals: AtomicU64,
+    segments: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -119,26 +164,203 @@ impl Level {
     }
 }
 
-impl AudioFrameSink for PipelineSink {
+/// Lock-free view of the speech worker state.
+#[derive(Debug)]
+struct SttStatus {
+    /// `SttState::Idle as u8`, etc.
+    state: AtomicU64,
+    vad_speech: AtomicBool,
+}
+
+impl SttStatus {
+    fn new() -> Self {
+        Self {
+            state: AtomicU64::new(SttState::Idle as u64),
+            vad_speech: AtomicBool::new(false),
+        }
+    }
+
+    fn set(&self, state: SttState) {
+        self.state.store(state as u64, Ordering::Relaxed);
+    }
+
+    fn set_speech(&self, active: bool) {
+        self.vad_speech.store(active, Ordering::Relaxed);
+    }
+
+    fn get(&self) -> SttState {
+        match self.state.load(Ordering::Relaxed) {
+            0 => SttState::Idle,
+            1 => SttState::Listening,
+            2 => SttState::Speech,
+            3 => SttState::Transcribing,
+            _ => SttState::Failed,
+        }
+    }
+
+    fn speech(&self) -> bool {
+        self.vad_speech.load(Ordering::Relaxed)
+    }
+}
+
+/// Capture-side sink: resamples to 16 kHz and hands frames to the worker.
+struct CaptureSink {
+    sender: mpsc::SyncSender<AudioFrame>,
+    resampler: LinearResampler,
+    metrics: Arc<Metrics>,
+    level: Arc<Level>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl AudioFrameSink for CaptureSink {
     fn on_frame(&mut self, frame: AudioFrame) {
         self.metrics.audio_frames.fetch_add(1, Ordering::Relaxed);
         self.level.store(frame.rms().min(1.0));
-        let segment = self.segment.fetch_add(1, Ordering::Relaxed) + 1;
-        let start = frame.start();
-        let end = frame.end();
-        let event = SubtitleEvent::instant(
-            self.session_id.clone(),
-            SegmentId::new(segment),
-            Revision::INITIAL,
-            start,
-            end,
-            Some(Language::English),
-            format!("[audio {:.1}s]", start.as_secs_f32()),
-            format!("Âm thanh {:.1}s", start.as_secs_f32()),
-        );
-        if self.publisher.publish(event) {
-            self.metrics.subtitles.fetch_add(1, Ordering::Relaxed);
+        let samples = if frame.sample_rate() == SampleRate::STT_INPUT {
+            frame.samples().to_vec()
+        } else {
+            self.resampler = LinearResampler::new(frame.sample_rate(), SampleRate::STT_INPUT);
+            self.resampler.process(frame.samples())
+        };
+        let frame = AudioFrame::new(samples, SampleRate::STT_INPUT, frame.start());
+        match self.sender.try_send(frame) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) | Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
+    }
+}
+
+/// Owns the running STT worker thread.
+struct SpeechWorker {
+    sender: Option<mpsc::SyncSender<AudioFrame>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl SpeechWorker {
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Dropping the sender disconnects the queue so the worker exits even
+        // if it is mid-wait.
+        self.sender = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Everything one speech worker needs.
+struct WorkerContext {
+    vad: SileroVad,
+    whisper: WhisperEngine,
+    stream: SpeechStream,
+    assembler: SubtitleAssembler,
+    publisher: BridgePublisher,
+    language: Option<Language>,
+    status: Arc<SttStatus>,
+    metrics: Arc<Metrics>,
+    last_subtitle: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl WorkerContext {
+    /// Run one recognizer result into subtitle events.
+    fn transcribe(&mut self, update: SpeechUpdate) {
+        self.status.set(SttState::Transcribing);
+        let result = match update.kind {
+            SpeechSegmentKind::Partial => self
+                .whisper
+                .transcribe_partial(update.segment_id, &update.audio, self.language.clone()),
+            SpeechSegmentKind::Final => self
+                .whisper
+                .transcribe_final(update.segment_id, &update.audio, self.language.clone()),
+        };
+        let segment = match result {
+            Ok(segment) => segment,
+            Err(_) => {
+                self.status.set(SttState::Listening);
+                return;
+            }
+        };
+        if segment.is_empty() {
+            self.status.set(SttState::Listening);
+            return;
+        }
+        let language = segment.language.clone();
+        // Translation is Phase 4: the Vietnamese field carries the source
+        // text unchanged, never a fabricated translation.
+        let event = match update.kind {
+            SpeechSegmentKind::Partial => self.assembler.instant(
+                &update,
+                language,
+                &segment.text,
+                &segment.text,
+            ),
+            SpeechSegmentKind::Final => {
+                self.assembler
+                    .final_(&update, language, &segment.text, &segment.text)
+            }
+        };
+        if let Some(event) = event {
+            if self.publisher.publish(event.clone()) {
+                self.metrics.subtitles.fetch_add(1, Ordering::Relaxed);
+                match event.stage {
+                    mox_core::SubtitleStage::Instant => {
+                        self.metrics.partials.fetch_add(1, Ordering::Relaxed);
+                    }
+                    mox_core::SubtitleStage::Final => {
+                        self.metrics.finals.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                // Final events supersede provisional text; only keep the
+                // latest for the UI preview.
+                if let Ok(mut slot) = self.last_subtitle.lock() {
+                    *slot = Some(event.original);
+                }
+            }
+        }
+        self.status.set(SttState::Listening);
+    }
+
+    /// Worker loop: drain audio, run VAD, transcribe closed segments.
+    fn run(mut self, receiver: mpsc::Receiver<AudioFrame>, stop: Arc<AtomicBool>) {
+        self.status.set(SttState::Listening);
+        while !stop.load(Ordering::SeqCst) {
+            let frame = match receiver.recv_timeout(WORKER_POLL) {
+                Ok(frame) => frame,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let vad_frames: Vec<VadFrame> = match self.vad.process(frame.samples()) {
+                Ok(frames) => frames,
+                Err(_) => {
+                    self.status.set(SttState::Failed);
+                    break;
+                }
+            };
+            self.status.set_speech(self.vad.in_speech());
+            let updates = self.stream.push(&frame, &vad_frames);
+            self.status.set(if self.stream.in_speech() {
+                SttState::Speech
+            } else {
+                SttState::Listening
+            });
+            for update in updates {
+                if update.kind == SpeechSegmentKind::Final {
+                    self.metrics.segments.fetch_add(1, Ordering::Relaxed);
+                }
+                self.transcribe(update);
+            }
+        }
+        // Flush the trailing speech run so a Stop does not lose it.
+        let _ = self.vad.finish();
+        for update in self.stream.finish() {
+            self.transcribe(update);
+        }
+        self.status.set_speech(false);
+        self.status.set(SttState::Idle);
     }
 }
 
@@ -147,17 +369,22 @@ pub struct Runtime {
     session: Option<TranslationSession>,
     bridge: Option<BridgeServer>,
     active_capture: Option<ActiveCapture>,
+    worker: Option<SpeechWorker>,
+    stt_status: Arc<SttStatus>,
     capture_source: AudioSource,
     last_capture_stats: Option<CaptureStatsSnapshot>,
     metrics: Arc<Metrics>,
     level: Arc<Level>,
     segment: Arc<AtomicU64>,
     origin: Instant,
-    last_subtitle: Option<String>,
+    last_subtitle: Arc<std::sync::Mutex<Option<String>>>,
     last_error: Option<String>,
     bridge_address: String,
     bridge_port: u16,
     model_root: Option<PathBuf>,
+    /// Explicit whisper model path; `None` resolves from the model root.
+    stt_model_path: Option<PathBuf>,
+    recognition_language: Option<Language>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -166,6 +393,7 @@ impl std::fmt::Debug for Runtime {
             .field("engine", &self.engine_status())
             .field("browser", &self.browser_status())
             .field("capture_running", &self.active_capture.is_some())
+            .field("stt", &self.stt_state())
             .finish_non_exhaustive()
     }
 }
@@ -182,17 +410,21 @@ impl Runtime {
             session: None,
             bridge: None,
             active_capture: None,
+            worker: None,
+            stt_status: Arc::new(SttStatus::new()),
             capture_source: AudioSource::SystemAudio,
             last_capture_stats: None,
             metrics: Arc::new(Metrics::default()),
             level: Arc::new(Level::new()),
             segment: Arc::new(AtomicU64::new(0)),
             origin: Instant::now(),
-            last_subtitle: None,
+            last_subtitle: Arc::new(std::sync::Mutex::new(None)),
             last_error: None,
             bridge_address: format!("ws://127.0.0.1:{}", mox_local_bridge::DEFAULT_PORT),
             bridge_port: mox_local_bridge::DEFAULT_PORT,
             model_root: None,
+            stt_model_path: None,
+            recognition_language: None,
         }
     }
 
@@ -204,15 +436,40 @@ impl Runtime {
         self
     }
 
-    /// Point the runtime at the on-disk model directory (used when models
-    /// are wired in; the path is only reported for now).
+    /// Point the runtime at the on-disk model directory.
     pub fn with_model_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.model_root = Some(root.into());
         self
     }
 
+    /// Use a specific whisper ggml model file.
+    pub fn with_stt_model(mut self, path: impl Into<PathBuf>) -> Self {
+        self.stt_model_path = Some(path.into());
+        self
+    }
+
+    /// Recognition language hint (`None` = auto-detect).
+    pub fn with_recognition_language(mut self, language: Option<Language>) -> Self {
+        self.recognition_language = language;
+        self
+    }
+
     pub fn model_root(&self) -> Option<&std::path::Path> {
         self.model_root.as_deref()
+    }
+
+    /// Resolve the whisper model to load: the explicit path, else the first
+    /// `stt/*.bin` file under the model root.
+    pub fn resolve_stt_model(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.stt_model_path {
+            return Some(path.clone());
+        }
+        let root = self.model_root.as_ref()?;
+        let entries = std::fs::read_dir(root.join("stt")).ok()?;
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "bin"))
     }
 
     pub fn engine_status(&self) -> EngineStatus {
@@ -261,13 +518,35 @@ impl Runtime {
         self.level.load()
     }
 
+    /// Coarse speech-recognition state.
+    pub fn stt_state(&self) -> SttState {
+        self.stt_status.get()
+    }
+
+    /// True while Silero VAD reports speech in the incoming audio.
+    pub fn vad_active(&self) -> bool {
+        self.stt_status.speech()
+    }
+
+    /// True when a speech worker is running.
+    pub fn stt_running(&self) -> bool {
+        self.worker.is_some()
+    }
+
     pub fn metrics(&self) -> RuntimeMetrics {
         RuntimeMetrics {
             audio_frames: self.metrics.audio_frames.load(Ordering::Relaxed),
             audio_frames_dropped: self
                 .last_capture_stats
-                .map_or(0, |stats| stats.frames_dropped),
+                .map_or(0, |stats| stats.frames_dropped)
+                + self
+                    .worker
+                    .as_ref()
+                    .map_or(0, |worker| worker.dropped.load(Ordering::Relaxed)),
             subtitles_published: self.metrics.subtitles.load(Ordering::Relaxed),
+            speech_segments: self.metrics.segments.load(Ordering::Relaxed),
+            partials: self.metrics.partials.load(Ordering::Relaxed),
+            finals: self.metrics.finals.load(Ordering::Relaxed),
         }
     }
 
@@ -275,8 +554,11 @@ impl Runtime {
         self.last_error.as_deref()
     }
 
-    pub fn last_subtitle(&self) -> Option<&str> {
-        self.last_subtitle.as_deref()
+    pub fn last_subtitle(&self) -> Option<String> {
+        self.last_subtitle
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 
     /// Uptime of the runtime, used for session-relative timestamps.
@@ -285,6 +567,7 @@ impl Runtime {
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
+        let model = self.resolve_stt_model();
         RuntimeSnapshot {
             engine: self.engine_status(),
             browser: self.browser_status(),
@@ -295,8 +578,15 @@ impl Runtime {
             capture_source: self.capture_source,
             capture_availability: self.capture_availability(),
             metrics: self.metrics(),
-            last_subtitle: self.last_subtitle.clone(),
+            last_subtitle: self.last_subtitle(),
             last_error: self.last_error.clone(),
+            stt: self.stt_state(),
+            vad_active: self.vad_active(),
+            stt_model: model
+                .as_ref()
+                .and_then(|path| path.file_stem())
+                .map(|stem| stem.to_string_lossy().into_owned()),
+            stt_model_loaded: model.is_some_and(|path| path.is_file()),
         }
     }
 
@@ -345,24 +635,65 @@ impl Runtime {
         Ok(id)
     }
 
-    /// Start real audio capture and feed the bridge.
+    /// Start speech recognition and (where available) audio capture.
+    ///
+    /// Fails honestly when no whisper model is installed; capture errors are
+    /// recorded but do not stop the session so the extension can still pair.
     pub fn start_capture(&mut self) -> Result<(), RuntimeError> {
+        if self.worker.is_some() {
+            return Ok(());
+        }
         let session = self.session.as_ref().ok_or(RuntimeError::NoSession)?;
         let session_id = session.id().clone();
         let publisher = match self.bridge.as_ref() {
             Some(bridge) => bridge.publisher(),
             None => return Err(RuntimeError::Bridge("bridge is not running".to_owned())),
         };
-        if self.active_capture.is_some() {
-            return Ok(());
-        }
 
-        let sink = Box::new(PipelineSink {
+        // Models and engines are built here, before any audio flows, so a
+        // missing model is reported instead of silently producing nothing.
+        let model_path = self.resolve_stt_model().ok_or_else(|| {
+            RuntimeError::Stt("no whisper model found (expected stt/*.bin)".to_owned())
+        })?;
+        let mut whisper = WhisperEngine::new();
+        whisper
+            .load_model(&model_path)
+            .map_err(|error| RuntimeError::Stt(error.to_string()))?;
+        let vad = SileroVad::new().map_err(|error| RuntimeError::Stt(error.to_string()))?;
+
+        let (sender, receiver) = mpsc::sync_channel(SPEECH_QUEUE_CAPACITY);
+        let stop = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicU64::new(0));
+
+        let context = WorkerContext {
+            vad,
+            whisper,
+            stream: SpeechStream::new(StreamConfig::default()),
+            assembler: SubtitleAssembler::new(session_id),
             publisher,
-            session_id,
-            segment: Arc::clone(&self.segment),
+            language: self.recognition_language.clone(),
+            status: Arc::clone(&self.stt_status),
+            metrics: Arc::clone(&self.metrics),
+            last_subtitle: Arc::clone(&self.last_subtitle),
+        };
+        let worker_stop = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("mox-speech".into())
+            .spawn(move || context.run(receiver, worker_stop))
+            .map_err(|error| RuntimeError::Stt(error.to_string()))?;
+        self.worker = Some(SpeechWorker {
+            sender: Some(sender.clone()),
+            stop,
+            handle: Some(handle),
+            dropped: Arc::clone(&dropped),
+        });
+
+        let sink = Box::new(CaptureSink {
+            sender,
+            resampler: LinearResampler::new(SampleRate::new(48_000), SampleRate::STT_INPUT),
             metrics: Arc::clone(&self.metrics),
             level: Arc::clone(&self.level),
+            dropped,
         });
         let backend = backend_for(self.capture_source);
         match start_capture(backend, self.capture_source, None, sink) {
@@ -372,6 +703,8 @@ impl Runtime {
             }
             Err(error) => {
                 self.last_error = Some(error.to_string());
+                // Keep the worker: the UI can still report state, and a
+                // resumed session may acquire capture later.
                 if let Some(session) = self.session.as_mut() {
                     let _ = session.pause();
                 }
@@ -389,6 +722,15 @@ impl Runtime {
             }
         }
         self.level.store(0.0);
+    }
+
+    /// Stop the speech worker, flushing the trailing segment first.
+    pub fn stop_stt(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.stop();
+        }
+        self.stt_status.set_speech(false);
+        self.stt_status.set(SttState::Idle);
     }
 
     pub fn pause(&mut self) -> Result<(), RuntimeError> {
@@ -414,9 +756,11 @@ impl Runtime {
         self.start_capture()
     }
 
-    /// Stop capture, the bridge, and the session; releases every resource.
+    /// Stop capture, the speech worker, the bridge, and the session; releases
+    /// every resource including the loaded whisper model.
     pub fn stop(&mut self) {
         self.stop_capture();
+        self.stop_stt();
         if let Some(mut bridge) = self.bridge.take() {
             if let Err(error) = bridge.stop() {
                 self.last_error = Some(error.to_string());
@@ -475,7 +819,9 @@ impl Runtime {
         self.metrics
             .subtitles
             .fetch_add(published, Ordering::Relaxed);
-        self.last_subtitle = Some(text.to_owned());
+        if let Ok(mut slot) = self.last_subtitle.lock() {
+            *slot = Some(text.to_owned());
+        }
         Ok(published)
     }
 
@@ -488,4 +834,20 @@ impl Runtime {
                 .unwrap_or_default()
         ))
     }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// True when `path` looks like a whisper ggml model (used by the UI).
+pub fn is_stt_model(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "bin")
+}
+
+/// Re-exported for the UI's model manager.
+pub fn stt_error_message(error: &SttError) -> String {
+    error.to_string()
 }

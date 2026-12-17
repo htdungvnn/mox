@@ -1,20 +1,71 @@
-//! Speech recognition engine surface.
+//! Speech recognition: Silero VAD speech segmentation and whisper.cpp
+//! transcription.
 //!
-//! Phase 1 provides capability metadata and the [`SttEngine`] boundary. The
-//! whisper.cpp binding is integrated in Phase 3.
+//! ```text
+//! 16 kHz PCM -> SileroVad -> mox_core::SpeechSegmenter -> WhisperEngine
+//! ```
+//!
+//! Both engines are synchronous. The runtime drives them from a worker
+//! thread so the GPUI thread is never blocked.
+//!
+//! Native acceleration comes from the `whisper-rs` (whisper.cpp/ggml) and
+//! `silero` (ONNX Runtime) bindings; this crate itself forbids `unsafe`.
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+pub mod vad;
+pub mod whisper;
+
+use std::path::Path;
 
 use mox_core::{
     audio::AudioFrame,
+    ids::SegmentId,
     language::Language,
     speech::{SpeechSegment, SpeechSegmentKind},
-    SttEngine, SttError,
+    SttEngine,
 };
 
-/// Which native backend this build will use.
+pub use vad::{detect_runs, speech_options, SileroVad};
+pub use whisper::{
+    language_code, language_from_id, Transcription, WhisperEngine, WhisperParams,
+};
+
+/// Model window the Silero VAD consumes at 16 kHz (32 ms).
+pub const VAD_FRAME_SAMPLES: usize = 512;
+
+/// Sample rate of the VAD and speech recognition front-end.
+pub const VAD_SAMPLE_RATE: u32 = 16_000;
+
+/// Failures from the speech recognition stack.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SttError {
+    #[error("no speech recognition model is loaded")]
+    NoModelLoaded,
+    #[error("the speech recognition model is invalid or unsupported: {0}")]
+    InvalidModel(String),
+    #[error("speech recognition failed: {0}")]
+    Inference(String),
+    #[error("voice activity detection failed: {0}")]
+    Vad(String),
+    #[error("the segment contains no usable audio")]
+    EmptyAudio,
+}
+
+impl From<SttError> for mox_core::SttError {
+    fn from(error: SttError) -> Self {
+        match error {
+            SttError::NoModelLoaded => mox_core::SttError::NoModelLoaded,
+            SttError::InvalidModel(message) => mox_core::SttError::InvalidModel(message),
+            SttError::Inference(message) | SttError::Vad(message) => {
+                mox_core::SttError::Inference(message)
+            }
+            SttError::EmptyAudio => mox_core::SttError::EmptyAudio,
+        }
+    }
+}
+
+/// Which native backend this build uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SttBackend {
     /// whisper.cpp through `whisper-rs`.
@@ -29,65 +80,57 @@ impl SttBackend {
     }
 }
 
-/// Languages the MVP recognizes.
-pub const SUPPORTED_LANGUAGES: [Language; 3] =
-    [Language::English, Language::Japanese, Language::Chinese];
-
-/// Engine that holds a loaded model but has no inference backend yet.
-///
-/// `transcribe` returns [`SttError::Inference`] until Phase 3 wires the real
-/// whisper.cpp decoder. Nothing here fabricates transcripts.
+/// The production recognition engine: one whisper model plus its params.
 #[derive(Debug, Default)]
-pub struct PlaceholderSttEngine {
-    model_path: Option<PathBuf>,
-    next_segment: u64,
+pub struct LocalSttEngine {
+    inner: WhisperEngine,
 }
 
-impl PlaceholderSttEngine {
+impl LocalSttEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     pub fn backend(&self) -> SttBackend {
         SttBackend::WhisperCpp
     }
+
+    pub fn whisper(&self) -> &WhisperEngine {
+        &self.inner
+    }
+
+    pub fn whisper_mut(&mut self) -> &mut WhisperEngine {
+        &mut self.inner
+    }
 }
 
-impl SttEngine for PlaceholderSttEngine {
-    fn load_model(&mut self, path: &Path) -> Result<(), SttError> {
-        if !path.is_file() {
-            return Err(SttError::InvalidModel(path.display().to_string()));
-        }
-        self.model_path = Some(path.to_path_buf());
-        Ok(())
+impl SttEngine for LocalSttEngine {
+    fn load_model(&mut self, path: &Path) -> Result<(), mox_core::SttError> {
+        self.inner.load_model(path).map_err(Into::into)
     }
 
     fn unload_model(&mut self) {
-        self.model_path = None;
+        self.inner.unload_model();
     }
 
     fn loaded_model(&self) -> Option<&Path> {
-        self.model_path.as_deref()
+        self.inner.loaded_model()
     }
 
     fn transcribe(
         &mut self,
         audio: &AudioFrame,
-        _language: Option<Language>,
-    ) -> Result<SpeechSegment, SttError> {
-        if self.model_path.is_none() {
-            return Err(SttError::NoModelLoaded);
-        }
-        if audio.is_empty() {
-            return Err(SttError::EmptyAudio);
-        }
-        self.next_segment += 1;
-        Err(SttError::Inference(format!(
-            "whisper.cpp inference is not wired yet (segment {}); see Phase 3",
-            self.next_segment
-        )))
+        language: Option<Language>,
+    ) -> Result<SpeechSegment, mox_core::SttError> {
+        self.inner
+            .transcribe_final(SegmentId::FIRST, audio, language)
+            .map_err(Into::into)
     }
 }
 
 /// Convert a partial transcript into a provisional segment.
 pub fn partial_segment(
-    segment_id: mox_core::ids::SegmentId,
+    segment_id: SegmentId,
     start: std::time::Duration,
     end: std::time::Duration,
     language: Option<Language>,
@@ -105,41 +148,37 @@ pub fn partial_segment(
 
 #[cfg(test)]
 mod tests {
-    use std::{path::Path, time::Duration};
+    use std::time::Duration;
 
-    use mox_core::{audio::SampleRate, ids::SegmentId};
+    use mox_core::audio::SampleRate;
 
     use super::*;
 
     #[test]
-    fn placeholder_reports_missing_model() {
-        let mut engine = PlaceholderSttEngine::default();
+    fn backend_name_is_whisper_cpp() {
+        assert_eq!(LocalSttEngine::new().backend().name(), "whisper.cpp");
+    }
+
+    #[test]
+    fn engine_reports_missing_model_without_fabricating_output() {
+        let mut engine = LocalSttEngine::new();
         let audio = AudioFrame::new(vec![0.1; 16_000], SampleRate::STT_INPUT, Duration::ZERO);
         assert_eq!(
             engine.transcribe(&audio, None).unwrap_err(),
-            SttError::NoModelLoaded
+            mox_core::SttError::NoModelLoaded
         );
     }
 
     #[test]
-    fn placeholder_rejects_missing_model_file() {
-        let mut engine = PlaceholderSttEngine::default();
-        let err = engine.load_model(Path::new("/nonexistent/whisper.bin"));
-        assert!(matches!(err, Err(SttError::InvalidModel(_))));
-    }
-
-    #[test]
-    fn placeholder_never_invents_transcripts() {
-        let path = std::env::temp_dir().join(format!("mox-whisper-{}.bin", std::process::id()));
-        std::fs::write(&path, b"not really a model").expect("write");
-        let mut engine = PlaceholderSttEngine::default();
-        engine.load_model(&path).expect("load");
-        let audio = AudioFrame::new(vec![0.1; 16_000], SampleRate::STT_INPUT, Duration::ZERO);
-        let err = engine
-            .transcribe(&audio, Some(Language::English))
-            .unwrap_err();
-        assert!(matches!(err, SttError::Inference(_)));
-        std::fs::remove_file(&path).expect("cleanup");
+    fn stt_errors_map_onto_core_errors() {
+        assert_eq!(
+            mox_core::SttError::from(SttError::Vad("boom".into())),
+            mox_core::SttError::Inference("boom".into())
+        );
+        assert_eq!(
+            mox_core::SttError::from(SttError::EmptyAudio),
+            mox_core::SttError::EmptyAudio
+        );
     }
 
     #[test]
