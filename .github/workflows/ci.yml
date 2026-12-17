@@ -65,15 +65,18 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
 
-      # ort-sys 2.0.0-rc.12 copies ONNX Runtime DLLs into
-      # `target/<profile>/examples` and `target/<profile>/deps` during its build
-      # script, but `examples/` does not exist on a fresh Windows checkout and
-      # the copy panics. Pre-create the directories (newer ort releases fix the
-      # build script itself; silero 0.7 pins the older API, so we stay on rc.12).
+      # ort-sys 2.0.0-rc.12 copies ONNX Runtime DLLs next to its build output
+      # (`target/<profile>/build`, plus `build/examples` and `build/deps`) during
+      # its build script, but those subdirectories don't exist on a fresh
+      # Windows checkout and the copy panics with "cannot find the path".
+      # Pre-create them (newer ort releases fix the build script itself;
+      # silero 0.7 pins the older API, so we stay on rc.12).
       - name: Prepare ONNX Runtime DLL directories
         if: matrix.platform.name == 'Windows'
         shell: bash
-        run: mkdir -p target/debug/examples target/debug/deps
+        run: |
+          mkdir -p target/debug/build/examples target/debug/build/deps
+          mkdir -p target/debug/examples target/debug/deps
 
       - name: Check formatting
         if: matrix.platform.name == 'Linux'
