@@ -30,7 +30,7 @@ use crate::{
     macos_support::{
         default_input_device, device_sample_rate, input_devices, microphone_permission,
     },
-    native::{BackendAvailability, CallbackSlot},
+    native::{BackendAvailability, BufferCallback, CallbackSlot},
 };
 
 type Sample = f32;
@@ -38,7 +38,7 @@ type Sample = f32;
 /// Microphone backend.
 pub struct MicrophoneBackend {
     unit: Option<AudioUnit>,
-    callback: Arc<CallbackSlot<Box<dyn FnMut(CapturedBuffer) + Send>>>,
+    callback: Arc<CallbackSlot<BufferCallback>>,
     running: Arc<AtomicBool>,
 }
 
@@ -135,7 +135,7 @@ impl NativeAudioBackend for MicrophoneBackend {
                 let Some(channel) = data.channels_mut().next() else {
                     return Ok(());
                 };
-                let samples: Vec<f32> = channel.iter().copied().collect();
+                let samples: Vec<f32> = channel.to_vec();
                 let timestamp = started.elapsed();
                 callback_slot.call(CapturedBuffer {
                     samples,

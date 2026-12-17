@@ -35,6 +35,9 @@ fn playwright_node_modules() -> Option<PathBuf> {
 
 #[test]
 #[ignore = "requires node, playwright-core, and a cached Chromium"]
+// The node child is reaped by `try_wait` inside the polling loop (or killed
+// and waited on the timeout path), which the lint does not model.
+#[allow(clippy::zombie_processes)]
 fn extension_renders_instant_and_final_from_the_bridge() {
     let root = workspace_root();
     let extension_dist = root.join("extension/dist");
@@ -67,6 +70,8 @@ fn extension_renders_instant_and_final_from_the_bridge() {
         .arg(&node_modules)
         .spawn()
         .expect("spawn node");
+    // The child is reaped by the polling loop below (try_wait) or killed on
+    // timeout; nothing leaves it to the OS.
 
     // Publish a synthetic pair periodically after startup: the extension may
     // still be pairing when the first events are queued, and the bridge only

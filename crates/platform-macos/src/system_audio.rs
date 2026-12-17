@@ -29,7 +29,7 @@ use crate::{
         cm_time_to_duration, missing_callback_error, screen_capture_permission,
         screencapturekit_availability,
     },
-    native::{captured_from_channels, BackendAvailability, CallbackSlot},
+    native::{captured_from_channels, BackendAvailability, BufferCallback, CallbackSlot},
 };
 
 /// Preferred capture sample rate; the pipeline resamples to 16 kHz.
@@ -38,7 +38,7 @@ const CAPTURE_CHANNELS: i32 = 2;
 
 /// SCK output handler forwarding audio buffers into the pipeline.
 struct AudioHandler {
-    callback: Arc<CallbackSlot<Box<dyn FnMut(CapturedBuffer) + Send>>>,
+    callback: Arc<CallbackSlot<BufferCallback>>,
     sample_rate: SampleRate,
 }
 
@@ -71,7 +71,7 @@ impl SCStreamOutputTrait for AudioHandler {
 /// ScreenCaptureKit system-audio backend.
 pub struct SystemAudioBackend {
     stream: Option<SCStream>,
-    callback: Arc<CallbackSlot<Box<dyn FnMut(CapturedBuffer) + Send>>>,
+    callback: Arc<CallbackSlot<BufferCallback>>,
     running: Arc<AtomicBool>,
     sample_rate: SampleRate,
 }

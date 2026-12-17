@@ -27,9 +27,7 @@ use mox_core::{
 };
 
 pub use vad::{detect_runs, speech_options, SileroVad};
-pub use whisper::{
-    language_code, language_from_id, Transcription, WhisperEngine, WhisperParams,
-};
+pub use whisper::{language_code, language_from_id, Transcription, WhisperEngine, WhisperParams};
 
 /// Model window the Silero VAD consumes at 16 kHz (32 ms).
 pub const VAD_FRAME_SAMPLES: usize = 512;

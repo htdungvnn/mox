@@ -154,7 +154,13 @@ impl SegmentBuffer {
         };
         let begin = to_index(start);
         let finish = to_index(end).max(begin);
-        let samples: Vec<f32> = self.samples.iter().skip(begin).take(finish - begin).copied().collect();
+        let samples: Vec<f32> = self
+            .samples
+            .iter()
+            .skip(begin)
+            .take(finish - begin)
+            .copied()
+            .collect();
         let offset = start.max(self.start);
         AudioFrame::new(samples, self.sample_rate, offset)
     }
@@ -183,11 +189,12 @@ impl SpeechStream {
         let vad = config.vad.sanitized();
         Self {
             config: StreamConfig { vad, ..config },
-            segmenter: SpeechSegmenter::new(vad, crate::vad::STT_FRAME_SAMPLES, crate::vad::STT_SAMPLE_RATE),
-            buffer: SegmentBuffer::new(
-                SampleRate::STT_INPUT,
-                config.max_buffer,
+            segmenter: SpeechSegmenter::new(
+                vad,
+                crate::vad::STT_FRAME_SAMPLES,
+                crate::vad::STT_SAMPLE_RATE,
             ),
+            buffer: SegmentBuffer::new(SampleRate::STT_INPUT, config.max_buffer),
             active: None,
             next_segment: 1,
             last_partial_at: Duration::ZERO,
@@ -240,7 +247,10 @@ impl SpeechStream {
         self.stats.finals += 1;
         let audio = self.buffer.slice(run.start, run.end);
         self.buffer.clear();
-        (!audio.is_empty()).then(|| SpeechUpdate {
+        if audio.is_empty() {
+            return None;
+        }
+        Some(SpeechUpdate {
             segment_id,
             kind: SpeechSegmentKind::Final,
             audio,
@@ -271,7 +281,9 @@ impl SpeechStream {
         };
         let start = self.buffer.start();
         let end = self.buffer.end();
-        let window_start = end.saturating_sub(self.config.max_partial_window).max(start);
+        let window_start = end
+            .saturating_sub(self.config.max_partial_window)
+            .max(start);
         let audio = self.buffer.slice(window_start, end);
         if audio.is_empty() {
             return;
@@ -459,7 +471,9 @@ mod tests {
             .collect();
         assert!(!partials.is_empty(), "partials are produced during speech");
         assert_eq!(finals.len(), 1);
-        assert!(partials.iter().all(|p| p.segment_id == finals[0].segment_id));
+        assert!(partials
+            .iter()
+            .all(|p| p.segment_id == finals[0].segment_id));
         assert!(finals[0].speech_end >= finals[0].speech_start);
     }
 
@@ -507,18 +521,26 @@ mod tests {
     fn revisions_increase_and_final_blocks_later_partials() {
         let mut assembler = SubtitleAssembler::new(SessionId::new("s1"));
         let partial = update(SpeechSegmentKind::Partial, 1);
-        let first = assembler.instant(&partial, None, "hello", "hello").expect("p1");
-        let second = assembler.instant(&partial, None, "hello wor", "hello wor").expect("p2");
+        let first = assembler
+            .instant(&partial, None, "hello", "hello")
+            .expect("p1");
+        let second = assembler
+            .instant(&partial, None, "hello wor", "hello wor")
+            .expect("p2");
         assert!(second.revision > first.revision);
 
         let final_ = update(SpeechSegmentKind::Final, 1);
-        let done = assembler.final_(&final_, None, "hello world", "hello world").expect("final");
+        let done = assembler
+            .final_(&final_, None, "hello world", "hello world")
+            .expect("final");
         assert!(done.revision > second.revision);
         assert!(assembler.is_finalized(SegmentId::new(1)));
         assert_eq!(assembler.finalized_count(), 1);
 
         // A late partial for the same segment is rejected.
-        assert!(assembler.instant(&partial, None, "stale", "stale").is_none());
+        assert!(assembler
+            .instant(&partial, None, "stale", "stale")
+            .is_none());
     }
 
     #[test]

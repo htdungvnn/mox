@@ -8,6 +8,11 @@
 //! macOS version without the frameworks) the backends refuse to start rather
 //! than pretending to capture.
 
+/// Callback the native audio thread invokes for every captured buffer.
+///
+/// Must return quickly: it runs on an OS-owned real-time thread.
+pub type BufferCallback = Box<dyn FnMut(super::capture::CapturedBuffer) + Send>;
+
 use mox_core::{
     audio::{AudioDeviceInfo, AudioSource, SampleRate},
     AudioCaptureError,

@@ -12,7 +12,6 @@
 
 use std::{
     fs,
-    net::TcpStream,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -30,9 +29,7 @@ use mox_local_bridge::{
 };
 use mox_stt::{detect_runs, SileroVad, WhisperEngine};
 use mox_ui::Runtime;
-use tungstenite::{client::IntoClientRequest, Message, WebSocket};
-
-type Client = WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+use tungstenite::{client::IntoClientRequest, Message};
 
 fn whisper_model() -> Option<PathBuf> {
     std::env::var_os("MOX_WHISPER_MODEL").map(PathBuf::from)
@@ -53,13 +50,16 @@ fn read_wav(path: &Path) -> Vec<f32> {
 }
 
 fn frames(samples: &[f32], frame: usize) -> impl Iterator<Item = AudioFrame> + '_ {
-    samples.chunks(frame).enumerate().map(move |(index, chunk)| {
-        AudioFrame::new(
-            chunk.to_vec(),
-            SampleRate::STT_INPUT,
-            Duration::from_secs_f64((index * frame) as f64 / 16_000.0),
-        )
-    })
+    samples
+        .chunks(frame)
+        .enumerate()
+        .map(move |(index, chunk)| {
+            AudioFrame::new(
+                chunk.to_vec(),
+                SampleRate::STT_INPUT,
+                Duration::from_secs_f64((index * frame) as f64 / 16_000.0),
+            )
+        })
 }
 
 #[test]
@@ -111,7 +111,10 @@ fn whisper_transcribes_real_speech() {
     engine.load_model(&model).expect("load whisper model");
     let audio = AudioFrame::new(samples, SampleRate::STT_INPUT, Duration::ZERO);
     let result = engine.transcribe(&audio, None).expect("transcribe");
-    assert!(!result.text.trim().is_empty(), "real speech must transcribe");
+    assert!(
+        !result.text.trim().is_empty(),
+        "real speech must transcribe"
+    );
     assert!(result.language.is_some(), "language is detected");
 }
 
@@ -178,14 +181,23 @@ fn vad_plus_whisper_produce_ordered_partial_then_final() {
 
     assert!(!instant.is_empty(), "partials are produced while speaking");
     assert!(!finals.is_empty(), "speech produces at least one final");
-    // Revisions are monotonic per segment and finals come last.
+    // Revisions are monotonic per segment and segment ids only grow.
     for pair in instant.windows(2) {
         if pair[0].segment_id == pair[1].segment_id {
             assert!(pair[1].revision > pair[0].revision);
+        } else {
+            assert!(pair[1].segment_id > pair[0].segment_id);
         }
     }
-    for instant in &instant {
-        assert!(!assembler.is_finalized(instant.segment_id) || instant.revision.get() >= 1);
+    // Every final supersedes the partials of its segment.
+    for final_ in &finals {
+        let last_partial = instant
+            .iter()
+            .filter(|event| event.segment_id == final_.segment_id)
+            .max_by_key(|event| event.revision);
+        if let Some(partial) = last_partial {
+            assert!(final_.revision > partial.revision);
+        }
     }
     let total = instant.len() + finals.len();
     assert!(total >= 2);
@@ -263,8 +275,10 @@ fn final_subtitle_reaches_the_browser_client() {
     for _ in 0..3 {
         match client.read() {
             Ok(Message::Text(text)) => {
-                if matches!(parse_server_message(text.as_bytes()), Ok(ServerToClient::Paired { .. }))
-                {
+                if matches!(
+                    parse_server_message(text.as_bytes()),
+                    Ok(ServerToClient::Paired { .. })
+                ) {
                     paired = true;
                     break;
                 }

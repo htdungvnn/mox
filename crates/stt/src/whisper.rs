@@ -20,11 +20,8 @@ use whisper_rs::{
 use crate::SttError;
 
 /// Languages the MVP recognizes, mapped to whisper.cpp language codes.
-pub const SUPPORTED_LANGUAGES: [Language; 3] = [
-    Language::English,
-    Language::Japanese,
-    Language::Chinese,
-];
+pub const SUPPORTED_LANGUAGES: [Language; 3] =
+    [Language::English, Language::Japanese, Language::Chinese];
 
 /// whisper.cpp language code for a [`Language`], or `None` for automatic
 /// detection.
@@ -50,7 +47,7 @@ pub fn language_from_id(id: i32) -> Option<Language> {
 }
 
 /// Tuning for transcription.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct WhisperParams {
     /// Recognition language hint; `None` lets the model detect it.
     pub language: Option<Language>,
@@ -58,16 +55,6 @@ pub struct WhisperParams {
     pub threads: usize,
     /// Translation flag is always off: mox translates with its own engine.
     pub translate: bool,
-}
-
-impl Default for WhisperParams {
-    fn default() -> Self {
-        Self {
-            language: None,
-            threads: 0,
-            translate: false,
-        }
-    }
 }
 
 impl WhisperParams {
@@ -225,7 +212,9 @@ impl WhisperEngine {
             };
             let start = segment.start_timestamp();
             let end = segment.end_timestamp();
-            let piece = segment.to_str_lossy().map_err(|e| SttError::Inference(e.to_string()))?;
+            let piece = segment
+                .to_str_lossy()
+                .map_err(|e| SttError::Inference(e.to_string()))?;
             let piece = piece.trim();
             if piece.is_empty() {
                 continue;
@@ -263,7 +252,12 @@ impl WhisperEngine {
         language: Option<Language>,
     ) -> Result<SpeechSegment, SttError> {
         let result = self.transcribe(audio, language)?;
-        Ok(segment_from(segment_id, audio, SpeechSegmentKind::Partial, result))
+        Ok(segment_from(
+            segment_id,
+            audio,
+            SpeechSegmentKind::Partial,
+            result,
+        ))
     }
 
     /// Transcribe as a finalized [`SpeechSegment`].
@@ -274,7 +268,12 @@ impl WhisperEngine {
         language: Option<Language>,
     ) -> Result<SpeechSegment, SttError> {
         let result = self.transcribe(audio, language)?;
-        Ok(segment_from(segment_id, audio, SpeechSegmentKind::Final, result))
+        Ok(segment_from(
+            segment_id,
+            audio,
+            SpeechSegmentKind::Final,
+            result,
+        ))
     }
 }
 

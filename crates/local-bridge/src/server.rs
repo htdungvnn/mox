@@ -582,7 +582,7 @@ fn authenticate(
         ClientToServer::Pair { pairing_code } => (None, pairing_code),
         // Any other message before pairing is unauthenticated traffic.
         _ => {
-            let _ = reject_and_close(socket, "not authenticated");
+            reject_and_close(socket, "not authenticated");
             return AuthOutcome::Reject;
         }
     };

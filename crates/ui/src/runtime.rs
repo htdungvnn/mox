@@ -270,12 +270,16 @@ impl WorkerContext {
     fn transcribe(&mut self, update: SpeechUpdate) {
         self.status.set(SttState::Transcribing);
         let result = match update.kind {
-            SpeechSegmentKind::Partial => self
-                .whisper
-                .transcribe_partial(update.segment_id, &update.audio, self.language.clone()),
-            SpeechSegmentKind::Final => self
-                .whisper
-                .transcribe_final(update.segment_id, &update.audio, self.language.clone()),
+            SpeechSegmentKind::Partial => self.whisper.transcribe_partial(
+                update.segment_id,
+                &update.audio,
+                self.language.clone(),
+            ),
+            SpeechSegmentKind::Final => self.whisper.transcribe_final(
+                update.segment_id,
+                &update.audio,
+                self.language.clone(),
+            ),
         };
         let segment = match result {
             Ok(segment) => segment,
@@ -292,12 +296,10 @@ impl WorkerContext {
         // Translation is Phase 4: the Vietnamese field carries the source
         // text unchanged, never a fabricated translation.
         let event = match update.kind {
-            SpeechSegmentKind::Partial => self.assembler.instant(
-                &update,
-                language,
-                &segment.text,
-                &segment.text,
-            ),
+            SpeechSegmentKind::Partial => {
+                self.assembler
+                    .instant(&update, language, &segment.text, &segment.text)
+            }
             SpeechSegmentKind::Final => {
                 self.assembler
                     .final_(&update, language, &segment.text, &segment.text)
@@ -555,10 +557,7 @@ impl Runtime {
     }
 
     pub fn last_subtitle(&self) -> Option<String> {
-        self.last_subtitle
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
+        self.last_subtitle.lock().ok().and_then(|slot| slot.clone())
     }
 
     /// Uptime of the runtime, used for session-relative timestamps.

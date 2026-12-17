@@ -10,9 +10,7 @@
 //! run, construction fails and the error is reported.
 
 use mox_core::{SpeechRun, SpeechSegmenter, VadConfig, VadFrame};
-use silero::{
-    SampleRate, Session, SpeechOptions, SpeechSegmenter as RunSegmenter, StreamState,
-};
+use silero::{SampleRate, Session, SpeechOptions, SpeechSegmenter as RunSegmenter, StreamState};
 
 use crate::{SttError, VAD_FRAME_SAMPLES, VAD_SAMPLE_RATE};
 
