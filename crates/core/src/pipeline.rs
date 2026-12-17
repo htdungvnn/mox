@@ -355,13 +355,36 @@ impl SubtitleAssembler {
         if update.kind != SpeechSegmentKind::Partial {
             return None;
         }
-        let revision = self.next_revision(update.segment_id);
-        let event = SubtitleEvent::instant(
-            self.session_id.clone(),
+        self.instant_text(
             update.segment_id,
-            revision,
             update.speech_start,
             update.speech_end,
+            language,
+            original,
+            translated,
+        )
+    }
+
+    /// Build a provisional event from already-recognized text.
+    ///
+    /// This is the form the translation service uses: it never needs the
+    /// audio again once the transcript exists.
+    pub fn instant_text(
+        &mut self,
+        segment_id: SegmentId,
+        start: Duration,
+        end: Duration,
+        language: Option<Language>,
+        original: &str,
+        translated: &str,
+    ) -> Option<SubtitleEvent> {
+        let revision = self.next_revision(segment_id);
+        let event = SubtitleEvent::instant(
+            self.session_id.clone(),
+            segment_id,
+            revision,
+            start,
+            end,
             language,
             original,
             translated,
@@ -380,19 +403,39 @@ impl SubtitleAssembler {
         if update.kind != SpeechSegmentKind::Final {
             return None;
         }
-        let revision = self.next_revision(update.segment_id);
-        let event = SubtitleEvent::final_(
-            self.session_id.clone(),
+        self.final_text(
             update.segment_id,
-            revision,
             update.speech_start,
             update.speech_end,
             language,
             original,
             translated,
+        )
+    }
+
+    /// Build the final event from already-recognized text.
+    pub fn final_text(
+        &mut self,
+        segment_id: SegmentId,
+        start: Duration,
+        end: Duration,
+        language: Option<Language>,
+        original: &str,
+        translated: &str,
+    ) -> Option<SubtitleEvent> {
+        let revision = self.next_revision(segment_id);
+        let event = SubtitleEvent::final_(
+            self.session_id.clone(),
+            segment_id,
+            revision,
+            start,
+            end,
+            language,
+            original,
+            translated,
         );
         if self.tracker.apply(&event).is_accepted() {
-            self.finals.push((update.segment_id, original.to_owned()));
+            self.finals.push((segment_id, original.to_owned()));
             Some(event)
         } else {
             None

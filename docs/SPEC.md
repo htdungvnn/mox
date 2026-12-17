@@ -1674,6 +1674,8 @@ Acceptance:
 - Final results remain stable.
 - Stale events are rejected.
 
+Status: implemented. llama.cpp (`llama-cpp-2`, Metal-enabled on Apple) with Qwen GGUF loading/unloading, a language-aware EN/JA/ZH -> VI prompt, greedy deterministic decoding, cooperative cancellation, output validation that never publishes the source or a non-Vietnamese reply, the single-model `SubtitleService` (bounded queue, Final priority, Instant deduplication, staleness rejection, two-segment Final context), and runtime wiring from Whisper through translation to the bridge are in place. Real-inference verification requires a Qwen GGUF; see `crates/translator/tests/qwen_inference.rs` (`MOX_QWEN_MODEL`).
+
 ## Phase 5: Local Bridge
 
 Implement:

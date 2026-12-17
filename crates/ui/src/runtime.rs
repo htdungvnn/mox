@@ -32,6 +32,7 @@ use mox_core::{
     pipeline::{SpeechStream, SpeechUpdate, StreamConfig, SubtitleAssembler},
     session::{BrowserConnectionStatus, EngineStatus, TranslationSession},
     speech::SpeechSegmentKind,
+    translation::TranslationPurpose,
     AudioFrame, AudioFrameSink, AudioSource, Language, SampleRate, SttError, SubtitleEvent,
     VadFrame,
 };
@@ -41,6 +42,7 @@ use mox_platform_macos::{
     LinearResampler,
 };
 use mox_stt::{SileroVad, WhisperEngine};
+use mox_translator::{ServiceConfig, ServiceStats, SubtitleService};
 
 /// Capacity of the capture -> speech worker queue, in 16 kHz frames.
 const SPEECH_QUEUE_CAPACITY: usize = 64;
@@ -114,6 +116,9 @@ pub struct RuntimeSnapshot {
     pub vad_active: bool,
     pub stt_model: Option<String>,
     pub stt_model_loaded: bool,
+    /// Translation model file stem, when one is installed.
+    pub translation_model: Option<String>,
+    pub translation_model_loaded: bool,
 }
 
 /// Errors from runtime control operations.
@@ -127,6 +132,8 @@ pub enum RuntimeError {
     Capture(String),
     #[error("speech recognition failed: {0}")]
     Stt(String),
+    #[error("translation failed: {0}")]
+    Translation(String),
     #[error("no session is active")]
     NoSession,
 }
@@ -257,12 +264,16 @@ struct WorkerContext {
     vad: SileroVad,
     whisper: WhisperEngine,
     stream: SpeechStream,
+    /// Translation of recognized text; `None` when no Qwen model is installed
+    /// (the worker then passes source text through and reports it).
+    translator: Option<SubtitleService>,
     assembler: SubtitleAssembler,
     publisher: BridgePublisher,
     language: Option<Language>,
     status: Arc<SttStatus>,
     metrics: Arc<Metrics>,
     last_subtitle: Arc<std::sync::Mutex<Option<String>>>,
+    translation_stats: Arc<std::sync::Mutex<ServiceStats>>,
 }
 
 impl WorkerContext {
@@ -293,37 +304,74 @@ impl WorkerContext {
             return;
         }
         let language = segment.language.clone();
-        // Translation is Phase 4: the Vietnamese field carries the source
-        // text unchanged, never a fabricated translation.
-        let event = match update.kind {
-            SpeechSegmentKind::Partial => {
-                self.assembler
-                    .instant(&update, language, &segment.text, &segment.text)
-            }
-            SpeechSegmentKind::Final => {
-                self.assembler
-                    .final_(&update, language, &segment.text, &segment.text)
-            }
+        let purpose = match update.kind {
+            SpeechSegmentKind::Partial => TranslationPurpose::Instant,
+            SpeechSegmentKind::Final => TranslationPurpose::Final,
         };
-        if let Some(event) = event {
-            if self.publisher.publish(event.clone()) {
-                self.metrics.subtitles.fetch_add(1, Ordering::Relaxed);
-                match event.stage {
-                    mox_core::SubtitleStage::Instant => {
-                        self.metrics.partials.fetch_add(1, Ordering::Relaxed);
-                    }
-                    mox_core::SubtitleStage::Final => {
-                        self.metrics.finals.fetch_add(1, Ordering::Relaxed);
-                    }
+
+        let Some(translator) = self.translator.as_mut() else {
+            // No translation model: publish the source text unchanged. The
+            // Vietnamese field never claims to be a translation.
+            let event = match update.kind {
+                SpeechSegmentKind::Partial => {
+                    self.assembler
+                        .instant(&update, language, &segment.text, &segment.text)
                 }
-                // Final events supersede provisional text; only keep the
-                // latest for the UI preview.
-                if let Ok(mut slot) = self.last_subtitle.lock() {
-                    *slot = Some(event.original);
+                SpeechSegmentKind::Final => {
+                    self.assembler
+                        .final_(&update, language, &segment.text, &segment.text)
                 }
+            };
+            if let Some(event) = event {
+                self.publish(event);
             }
+            self.status.set(SttState::Listening);
+            return;
+        };
+
+        // Queue the transcript, then translate everything ready. Final work
+        // is served first by the coordinator, so a pending Final is never
+        // delayed by Instant revisions.
+        translator.submit(
+            update.segment_id,
+            purpose,
+            update.speech_start,
+            update.speech_end,
+            language,
+            segment.text,
+        );
+        let mut published = Vec::new();
+        let mut publisher = |event: SubtitleEvent| {
+            published.push(event);
+            true
+        };
+        translator.drain(&mut publisher);
+        if let Ok(mut stats) = self.translation_stats.lock() {
+            *stats = translator.stats();
+        }
+        for event in published {
+            self.publish(event);
         }
         self.status.set(SttState::Listening);
+    }
+
+    fn publish(&mut self, event: SubtitleEvent) {
+        if self.publisher.publish(event.clone()) {
+            self.metrics.subtitles.fetch_add(1, Ordering::Relaxed);
+            match event.stage {
+                mox_core::SubtitleStage::Instant => {
+                    self.metrics.partials.fetch_add(1, Ordering::Relaxed);
+                }
+                mox_core::SubtitleStage::Final => {
+                    self.metrics.finals.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            // Final events supersede provisional text; only keep the latest
+            // for the UI preview.
+            if let Ok(mut slot) = self.last_subtitle.lock() {
+                *slot = Some(event.original);
+            }
+        }
     }
 
     /// Worker loop: drain audio, run VAD, transcribe closed segments.
@@ -386,7 +434,10 @@ pub struct Runtime {
     model_root: Option<PathBuf>,
     /// Explicit whisper model path; `None` resolves from the model root.
     stt_model_path: Option<PathBuf>,
+    /// Explicit Qwen GGUF path; `None` resolves from the model root.
+    translation_model_path: Option<PathBuf>,
     recognition_language: Option<Language>,
+    translation_stats: Arc<std::sync::Mutex<ServiceStats>>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -426,7 +477,9 @@ impl Runtime {
             bridge_port: mox_local_bridge::DEFAULT_PORT,
             model_root: None,
             stt_model_path: None,
+            translation_model_path: None,
             recognition_language: None,
+            translation_stats: Arc::new(std::sync::Mutex::new(ServiceStats::default())),
         }
     }
 
@@ -447,6 +500,12 @@ impl Runtime {
     /// Use a specific whisper ggml model file.
     pub fn with_stt_model(mut self, path: impl Into<PathBuf>) -> Self {
         self.stt_model_path = Some(path.into());
+        self
+    }
+
+    /// Use a specific Qwen GGUF translation model file.
+    pub fn with_translation_model(mut self, path: impl Into<PathBuf>) -> Self {
+        self.translation_model_path = Some(path.into());
         self
     }
 
@@ -472,6 +531,27 @@ impl Runtime {
             .flatten()
             .map(|entry| entry.path())
             .find(|path| path.extension().is_some_and(|ext| ext == "bin"))
+    }
+
+    /// Resolve the Qwen model to load: the explicit path, else the first
+    /// `translation/*.gguf` file under the model root.
+    pub fn resolve_translation_model(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.translation_model_path {
+            return Some(path.clone());
+        }
+        let root = self.model_root.as_ref()?;
+        let entries = std::fs::read_dir(root.join("translation")).ok()?;
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "gguf"))
+    }
+
+    /// Translation counters, or `None` when no translation model is loaded.
+    pub fn translation_stats(&self) -> ServiceStats {
+        self.translation_stats
+            .lock()
+            .map_or(ServiceStats::default(), |stats| *stats)
     }
 
     pub fn engine_status(&self) -> EngineStatus {
@@ -567,6 +647,7 @@ impl Runtime {
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let model = self.resolve_stt_model();
+        let translation = self.resolve_translation_model();
         RuntimeSnapshot {
             engine: self.engine_status(),
             browser: self.browser_status(),
@@ -586,6 +667,11 @@ impl Runtime {
                 .and_then(|path| path.file_stem())
                 .map(|stem| stem.to_string_lossy().into_owned()),
             stt_model_loaded: model.is_some_and(|path| path.is_file()),
+            translation_model: translation
+                .as_ref()
+                .and_then(|path| path.file_stem())
+                .map(|stem| stem.to_string_lossy().into_owned()),
+            translation_model_loaded: translation.is_some_and(|path| path.is_file()),
         }
     }
 
@@ -660,6 +746,25 @@ impl Runtime {
             .map_err(|error| RuntimeError::Stt(error.to_string()))?;
         let vad = SileroVad::new().map_err(|error| RuntimeError::Stt(error.to_string()))?;
 
+        // Translation is optional: without a Qwen GGUF the pipeline still
+        // runs and publishes source text, and the snapshot reports the
+        // missing model instead of pretending to translate.
+        let translator = match self.resolve_translation_model() {
+            Some(path) => {
+                let mut service = SubtitleService::new(
+                    mox_translator::QwenEngine::new(),
+                    session_id.clone(),
+                    ServiceConfig::default(),
+                );
+                service
+                    .engine_mut()
+                    .load_model(&path)
+                    .map_err(|error| RuntimeError::Translation(error.to_string()))?;
+                Some(service)
+            }
+            None => None,
+        };
+
         let (sender, receiver) = mpsc::sync_channel(SPEECH_QUEUE_CAPACITY);
         let stop = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
@@ -668,12 +773,14 @@ impl Runtime {
             vad,
             whisper,
             stream: SpeechStream::new(StreamConfig::default()),
+            translator,
             assembler: SubtitleAssembler::new(session_id),
             publisher,
             language: self.recognition_language.clone(),
             status: Arc::clone(&self.stt_status),
             metrics: Arc::clone(&self.metrics),
             last_subtitle: Arc::clone(&self.last_subtitle),
+            translation_stats: Arc::clone(&self.translation_stats),
         };
         let worker_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()

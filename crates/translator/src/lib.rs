@@ -1,12 +1,11 @@
 //! Dual-layer translation coordination.
 //!
-//! Phase 1 provides:
-//!
 //! - The prompt contract from SPEC §8.3.
 //! - The [`TranslationCoordinator`] scheduler policy: bounded queues, Final
 //!   priority, and cancellation of superseded Instant work.
-//!
-//! The llama.cpp binding is integrated in Phase 4.
+//! - [`QwenEngine`]: llama.cpp inference over a local Qwen GGUF model.
+//! - [`SubtitleService`]: the single-model worker that turns speech updates
+//!   into translated subtitle events.
 
 #![forbid(unsafe_code)]
 
@@ -17,6 +16,14 @@ use mox_core::{
     subtitle::SubtitleStage,
     TranslationRequest,
 };
+
+pub mod qwen;
+pub mod service;
+
+pub use qwen::{
+    CancelToken, QwenEngine, QwenParams, TimedTranslation, TranslationTiming, MAX_NEW_TOKENS,
+};
+pub use service::{percentile_ms, ServiceConfig, ServiceStats, SubtitleService};
 
 /// Instruction prefix shared by Instant and Final requests.
 pub const TRANSLATION_INSTRUCTION: &str = "Translate the supplied speech transcript into natural \
@@ -33,6 +40,11 @@ pub fn build_prompt(request: &TranslationRequest) -> String {
     let mut prompt = String::with_capacity(256);
     prompt.push_str(TRANSLATION_INSTRUCTION);
     prompt.push_str("\n\n");
+    if let Some(language) = request.source_language.as_ref().and_then(spoken_name) {
+        prompt.push_str("The transcript is in ");
+        prompt.push_str(language);
+        prompt.push_str(".\n\n");
+    }
     if !request.context.is_empty() {
         prompt.push_str("Previous context:\n");
         for (original, vietnamese) in &request.context {
@@ -57,6 +69,81 @@ pub fn build_prompt(request: &TranslationRequest) -> String {
         }
     });
     prompt
+}
+
+/// English name of a spoken source language, used in prompts.
+pub fn spoken_name(language: &mox_core::language::Language) -> Option<&'static str> {
+    use mox_core::language::Language;
+    match language {
+        Language::English => Some("English"),
+        Language::Japanese => Some("Japanese"),
+        Language::Chinese => Some("Chinese"),
+        Language::Vietnamese => Some("Vietnamese"),
+        Language::Other(_) => None,
+    }
+}
+
+/// The production translation engine: one Qwen GGUF model served through
+/// llama.cpp.
+#[derive(Debug, Default)]
+pub struct LocalTranslatorEngine {
+    inner: QwenEngine,
+}
+
+impl LocalTranslatorEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn qwen(&self) -> &QwenEngine {
+        &self.inner
+    }
+
+    pub fn qwen_mut(&mut self) -> &mut QwenEngine {
+        &mut self.inner
+    }
+}
+
+impl mox_core::TranslatorEngine for LocalTranslatorEngine {
+    fn load_model(&mut self, path: &std::path::Path) -> Result<(), mox_core::TranslationError> {
+        self.inner.load_model(path)
+    }
+
+    fn unload_model(&mut self) {
+        self.inner.unload_model();
+    }
+
+    fn loaded_model(&self) -> Option<&std::path::Path> {
+        self.inner.loaded_model()
+    }
+
+    fn translate(
+        &mut self,
+        request: &TranslationRequest,
+    ) -> Result<mox_core::TranslationOutput, mox_core::TranslationError> {
+        self.inner.translate(request)
+    }
+}
+
+impl mox_core::TranslatorEngine for QwenEngine {
+    fn load_model(&mut self, path: &std::path::Path) -> Result<(), mox_core::TranslationError> {
+        QwenEngine::load_model(self, path)
+    }
+
+    fn unload_model(&mut self) {
+        QwenEngine::unload_model(self);
+    }
+
+    fn loaded_model(&self) -> Option<&std::path::Path> {
+        QwenEngine::loaded_model(self)
+    }
+
+    fn translate(
+        &mut self,
+        request: &TranslationRequest,
+    ) -> Result<mox_core::TranslationOutput, mox_core::TranslationError> {
+        QwenEngine::translate(self, request)
+    }
 }
 
 /// A request waiting for the shared translation model.

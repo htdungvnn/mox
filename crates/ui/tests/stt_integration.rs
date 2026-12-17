@@ -35,6 +35,10 @@ fn whisper_model() -> Option<PathBuf> {
     std::env::var_os("MOX_WHISPER_MODEL").map(PathBuf::from)
 }
 
+fn translation_model() -> Option<PathBuf> {
+    std::env::var_os("MOX_QWEN_MODEL").map(PathBuf::from)
+}
+
 fn speech_wav() -> Option<PathBuf> {
     std::env::var_os("MOX_SPEECH_WAV").map(PathBuf::from)
 }
@@ -348,6 +352,44 @@ fn capture_stop_keeps_the_sink_bounded() {
     assert_eq!(metrics.audio_frames_dropped, 0);
     assert_eq!(metrics.partials, 0);
     assert_eq!(metrics.finals, 0);
+}
+
+#[test]
+fn runtime_reports_missing_translation_model_honestly() {
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_model_root("/nonexistent/mox/models");
+    runtime.start().expect("session");
+    let snapshot = runtime.snapshot();
+    assert_eq!(snapshot.translation_model, None);
+    assert!(!snapshot.translation_model_loaded);
+    assert_eq!(runtime.resolve_translation_model(), None);
+    runtime.stop();
+}
+
+#[test]
+fn runtime_resolves_and_releases_the_translation_model() {
+    let Some(model) = translation_model() else {
+        eprintln!("skipping: set MOX_QWEN_MODEL");
+        return;
+    };
+    let Some(whisper) = whisper_model() else {
+        eprintln!("skipping: set MOX_WHISPER_MODEL");
+        return;
+    };
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_stt_model(&whisper)
+        .with_translation_model(&model);
+    assert_eq!(runtime.resolve_translation_model(), Some(model));
+    runtime.start().expect("session");
+    // Capture may be unavailable; the worker (and its Qwen model) must still
+    // be wired and released by stop().
+    let _ = runtime.start_capture();
+    assert!(runtime.stt_running());
+    runtime.stop();
+    assert!(!runtime.stt_running());
+    assert_eq!(runtime.translation_stats().failed, 0);
 }
 
 #[test]
