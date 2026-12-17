@@ -275,6 +275,66 @@ fn settings_apply_to_the_runtime_and_persist() {
 }
 
 #[test]
+fn input_device_selection_persists_and_missing_devices_are_reported() {
+    let dir = std::env::temp_dir().join(format!("mox-rt-device-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = mox_core::SettingsStore::in_dir(&dir);
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_settings(store.clone(), mox_core::config::AppConfig::default());
+    runtime.refresh_input_devices();
+
+    // A device id the machine cannot have: selection is saved, but the
+    // runtime marks it unavailable instead of switching to another source.
+    runtime
+        .select_input_device(Some("mox-test-missing-device".to_owned()))
+        .expect("select");
+    assert_eq!(
+        runtime.selected_input_device(),
+        Some("mox-test-missing-device")
+    );
+    assert_eq!(
+        runtime.unavailable_input_device(),
+        Some("mox-test-missing-device")
+    );
+    assert_eq!(
+        runtime.selected_input_device_label().as_deref(),
+        Some("mox-test-missing-device (disconnected)")
+    );
+    let loaded = store.load().expect("load").config;
+    assert_eq!(
+        loaded.audio.input_device.as_deref(),
+        Some("mox-test-missing-device")
+    );
+
+    // Back to following the system default.
+    runtime.select_input_device(None).expect("clear");
+    assert_eq!(runtime.selected_input_device(), None);
+    assert_eq!(runtime.unavailable_input_device(), None);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn sessions_can_be_started_and_stopped_repeatedly() {
+    let mut runtime = Runtime::new().with_bridge_port(0);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let id = runtime.start().expect("start");
+        assert!(runtime.engine_status().is_active());
+        assert!(runtime.pairing_code().is_some());
+        runtime.stop();
+        assert!(!runtime.engine_status().is_active());
+        assert!(runtime.pairing_code().is_none());
+        // Events from a stopped session are refused, never delivered stale.
+        assert!(runtime.publish_synthetic("stale").is_err());
+        ids.push(id);
+    }
+    // Each session is a fresh identity: no worker or context is reused.
+    assert_eq!(ids.len(), 3);
+    assert!(ids[0] != ids[1] && ids[1] != ids[2]);
+}
+
+#[test]
 fn latency_summary_is_available_from_the_runtime() {
     let runtime = Runtime::new().with_bridge_port(0);
     let latency = runtime.latency();

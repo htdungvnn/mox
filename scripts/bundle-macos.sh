@@ -54,6 +54,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <string>$VERSION</string>
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleExecutable</key>
@@ -72,8 +76,19 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc signature so macOS treats the bundle as a single identity for
-# microphone/screen-recording permission prompts. Unsigned if codesign fails.
-codesign --force --deep --sign - "$APP" 2>/dev/null || echo "warning: ad-hoc codesign failed; bundle is unsigned"
+# Signing:
+# - MOX_CODESIGN_IDENTITY set: sign with that Developer ID certificate
+#   (hardened runtime) so the bundle can be notarized. Requires the
+#   certificate to be installed in the login keychain.
+# - otherwise: ad-hoc signature so macOS treats the bundle as a single
+#   identity for microphone/screen-recording permission prompts.
+if [ -n "${MOX_CODESIGN_IDENTITY:-}" ]; then
+    echo "signing with $MOX_CODESIGN_IDENTITY..."
+    codesign --force --options runtime --timestamp \
+        --sign "$MOX_CODESIGN_IDENTITY" "$APP"
+    codesign --verify --strict --verbose=2 "$APP"
+else
+    codesign --force --deep --sign - "$APP" 2>/dev/null || echo "warning: ad-hoc codesign failed; bundle is unsigned"
+fi
 
 echo "created $APP"

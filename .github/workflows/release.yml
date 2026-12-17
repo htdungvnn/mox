@@ -1,11 +1,20 @@
 name: Release
 
+# Builds release artifacts on every v* tag (or manually), but only publishes a
+# GitHub Release when dispatched with `publish` enabled. Nothing is uploaded to
+# the Chrome Web Store or Edge Add-ons from here.
+
 on:
   push:
     tags:
       - "v*"
 
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Create the GitHub Release for this tag"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,6 +34,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Validate Version
         id: version
@@ -37,7 +48,53 @@ jobs:
             exit 1
           fi
 
+          # The tag must match the workspace version (single source of truth).
+          WORKSPACE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$VERSION" != "v$WORKSPACE_VERSION" ]; then
+            echo "Tag $VERSION does not match workspace version $WORKSPACE_VERSION."
+            exit 1
+          fi
+
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: Build macOS DMG
+    needs: validate
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Package DMG
+        run: scripts/package-macos.sh
+
+      - name: Checksums
+        shell: bash
+        run: |
+          cd target/macos
+          shasum -a 256 Mox-*.dmg > SHA256SUMS-macos.txt
+          cat SHA256SUMS-macos.txt
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: |
+            target/macos/Mox-*.dmg
+            target/macos/SHA256SUMS-macos.txt
+          if-no-files-found: error
+          retention-days: 14
 
   build-extension:
     name: Build Browser Extension
@@ -51,6 +108,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -69,24 +128,38 @@ jobs:
         shell: bash
         run: |
           cd dist
-
           zip -r \
             "../browser-extension-${GITHUB_REF_NAME}.zip" \
             .
 
-      - name: Upload Release Artifact
+      - name: Checksum
+        shell: bash
+        run: |
+          cd ..
+          shasum -a 256 browser-extension-*.zip > SHA256SUMS-extension.txt
+          cat SHA256SUMS-extension.txt
+
+      - name: Upload Extension Artifact
         uses: actions/upload-artifact@v7
         with:
           name: release-extension
-          path: extension/browser-extension-*.zip
+          path: |
+            extension/browser-extension-*.zip
+            extension/SHA256SUMS-extension.txt
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
 
   publish:
     name: Publish GitHub Release
     needs:
       - validate
+      - build-macos
       - build-extension
+
+    # Manual dispatch must explicitly opt in; a tag push only builds.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish
 
     runs-on: ubuntu-latest
 
@@ -97,8 +170,15 @@ jobs:
       - name: Download Artifacts
         uses: actions/download-artifact@v8
         with:
-          name: release-extension
           path: release
+          merge-multiple: true
+
+      - name: Combine Checksums
+        shell: bash
+        run: |
+          cd release
+          cat SHA256SUMS-*.txt > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish Release
         env:
@@ -107,7 +187,9 @@ jobs:
         shell: bash
         run: |
           gh release create "$VERSION" \
+            release/*.dmg \
             release/*.zip \
+            release/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
             --title "$VERSION" \
             --generate-notes \

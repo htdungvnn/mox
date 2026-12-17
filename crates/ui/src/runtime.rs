@@ -28,6 +28,7 @@ use std::{
 };
 
 use mox_core::{
+    audio::AudioDeviceInfo,
     config::AppConfig,
     history::FinalTranscriptEntry,
     ids::{Revision, SegmentId, SessionId},
@@ -533,6 +534,11 @@ pub struct Runtime {
     config: AppConfig,
     settings: Option<SettingsStore>,
     history: Option<HistoryStore>,
+    /// Input devices seen the last time the list was refreshed.
+    input_devices: Vec<AudioDeviceInfo>,
+    /// Configured input device is not present right now; capture refuses to
+    /// silently fall back to another source.
+    input_device_unavailable: Option<String>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -579,6 +585,8 @@ impl Runtime {
             config: AppConfig::default(),
             settings: None,
             history: None,
+            input_devices: Vec::new(),
+            input_device_unavailable: None,
         }
     }
 
@@ -758,6 +766,62 @@ impl Runtime {
 
     pub fn capture_availability(&self) -> BackendAvailability {
         mox_platform_macos::availability(self.capture_source)
+    }
+
+    /// Refresh the microphone list from CoreAudio and reconcile it with the
+    /// configured selection.
+    ///
+    /// Never switches to another device silently: an explicitly selected
+    /// device that disappeared is remembered as unavailable and reported,
+    /// so capture refuses to start instead of using an unintended source.
+    pub fn refresh_input_devices(&mut self) {
+        self.input_devices = backend_for(AudioSource::Microphone)
+            .devices()
+            .unwrap_or_default();
+        let selected = self.config.audio.input_device.as_deref();
+        self.input_device_unavailable = match selected {
+            Some(id) if !self.input_devices.iter().any(|device| device.id == id) => {
+                Some(id.to_owned())
+            }
+            _ => None,
+        };
+    }
+
+    /// Input devices from the last refresh (see [`Self::refresh_input_devices`]).
+    pub fn input_devices(&self) -> &[AudioDeviceInfo] {
+        &self.input_devices
+    }
+
+    /// Configured input device id, if the user picked one.
+    pub fn selected_input_device(&self) -> Option<&str> {
+        self.config.audio.input_device.as_deref()
+    }
+
+    /// Configured device that is no longer connected, if any.
+    pub fn unavailable_input_device(&self) -> Option<&str> {
+        self.input_device_unavailable.as_deref()
+    }
+
+    /// Display name for the configured device, marking a disconnected one.
+    pub fn selected_input_device_label(&self) -> Option<String> {
+        let selected = self.selected_input_device()?;
+        let name = self
+            .input_devices
+            .iter()
+            .find(|device| device.id == selected)
+            .map(|device| device.name.clone());
+        Some(match name {
+            Some(name) => name,
+            None => format!("{selected} (disconnected)"),
+        })
+    }
+
+    /// Pick the microphone by device id (`None` = follow the system default)
+    /// and persist the choice.
+    pub fn select_input_device(&mut self, device: Option<String>) -> Result<(), RuntimeError> {
+        self.update_config(|config| config.audio.input_device = device)?;
+        self.refresh_input_devices();
+        Ok(())
     }
 
     pub fn audio_level(&self) -> f32 {
@@ -971,7 +1035,26 @@ impl Runtime {
             dropped,
         });
         let backend = backend_for(self.capture_source);
-        match start_capture(backend, self.capture_source, None, sink) {
+        // Honor the saved device; refuse instead of silently capturing from a
+        // different microphone when it is no longer connected.
+        let device = self.config.audio.input_device.clone();
+        if let Some(id) = device.as_deref() {
+            if self.capture_source == AudioSource::Microphone
+                && !self.input_devices.iter().any(|info| info.id == id)
+            {
+                // The list may simply be stale (device just plugged in).
+                self.refresh_input_devices();
+            }
+            if self.capture_source == AudioSource::Microphone
+                && !self.input_devices.iter().any(|info| info.id == id)
+            {
+                self.input_device_unavailable = Some(id.to_owned());
+                let message = format!("selected input device {id} is not connected");
+                self.last_error = Some(message.clone());
+                return Err(RuntimeError::Capture(message));
+            }
+        }
+        match start_capture(backend, self.capture_source, device.as_deref(), sink) {
             Ok(active) => {
                 self.active_capture = Some(active);
                 Ok(())
@@ -1101,8 +1184,12 @@ impl Runtime {
     }
 
     fn new_session_id() -> SessionId {
+        // Milliseconds alone collide when sessions restart quickly, so a
+        // process-wide counter keeps ids unique (history is keyed by id).
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
         SessionId::new(format!(
-            "session-{}",
+            "session-{}-{sequence}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
