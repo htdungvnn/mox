@@ -1,4 +1,4 @@
-# [App Name]
+# MOX
 
 Offline, real-time AI subtitle translation for online videos.
 
@@ -89,4 +89,5 @@ See [LICENSE](LICENSE).
 
 Third-party libraries and AI models retain their
 respective licenses.
+
 # mox
