@@ -12,7 +12,7 @@ use std::{
 };
 
 use mox_stt_ipc::{
-    transport, AudioFrameMsg, ClientMessage, Envelope, HelperMessage, Hello, PROTOCOL_VERSION,
+    transport, AudioFrameMsg, ClientMessage, Envelope, Hello, HelperMessage, PROTOCOL_VERSION,
 };
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -117,11 +117,8 @@ fn helper_process_handshakes_loads_a_model_and_transcribes() {
             sample_rate: 16_000,
             samples: chunk.to_vec(),
         };
-        transport::write_envelope(
-            &mut stream,
-            &Envelope::client(ClientMessage::Audio(frame)),
-        )
-        .expect("audio");
+        transport::write_envelope(&mut stream, &Envelope::client(ClientMessage::Audio(frame)))
+            .expect("audio");
         // Drain whatever the helper produced so far (non-blocking enough: the
         // helper answers each block synchronously).
         transport::set_read_timeout(&stream, Some(Duration::from_millis(50))).ok();
@@ -137,8 +134,7 @@ fn helper_process_handshakes_loads_a_model_and_transcribes() {
         }
         transport::set_read_timeout(&stream, Some(Duration::from_secs(30))).ok();
     }
-    transport::write_envelope(&mut stream, &Envelope::client(ClientMessage::Stop))
-        .expect("stop");
+    transport::write_envelope(&mut stream, &Envelope::client(ClientMessage::Stop)).expect("stop");
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         match transport::read_envelope(&mut stream) {
@@ -159,7 +155,10 @@ fn helper_process_handshakes_loads_a_model_and_transcribes() {
         finals.len(),
         started.elapsed()
     );
-    assert!(!finals.is_empty(), "real speech produces a final transcript");
+    assert!(
+        !finals.is_empty(),
+        "real speech produces a final transcript"
+    );
     assert!(
         finals.iter().all(|final_| !final_.text.trim().is_empty()),
         "finals carry text"

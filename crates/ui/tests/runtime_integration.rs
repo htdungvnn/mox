@@ -445,15 +445,54 @@ fn helper_crash_does_not_crash_mox_and_a_restart_is_clean() {
     };
     let mut runtime = Runtime::new().with_bridge_port(0).with_stt_model(&model);
     runtime.start().expect("session");
-    let _ = runtime.start_capture();
+    runtime.start_speech_only().expect("speech worker");
     assert!(runtime.stt_running());
-    // A crash is contained: stopping a session whose helper died must still
-    // succeed and leave no worker behind.
+
+    // Kill the helper process out from under the supervisor: a crash must be
+    // contained (Failed state, mox still alive) and never abort the app.
+    let pids = helper_pids();
+    assert!(!pids.is_empty(), "the helper process is running");
+    for pid in &pids {
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status();
+    }
+    assert!(
+        wait_for(
+            || matches!(runtime.stt_state(), SttState::Failed | SttState::Idle),
+            Duration::from_secs(10)
+        ),
+        "a dead helper is reported, got {:?}",
+        runtime.stt_state()
+    );
+    // The rest of the app is untouched: the bridge still serves.
+    assert!(runtime.bridge_status().is_some());
     runtime.stop();
     assert!(!runtime.stt_running());
     assert_eq!(runtime.stt_state(), SttState::Idle);
     // Restart creates a fresh session with a fresh helper.
     runtime.start().expect("restart");
-    let _ = runtime.start_capture();
+    runtime.start_speech_only().expect("speech worker again");
     runtime.stop();
+}
+
+/// PIDs of `mox-stt-helper` processes owned by this test process.
+fn helper_pids() -> Vec<u32> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+        .expect("ps");
+    let me = std::process::id();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(2, char::is_whitespace);
+            let pid = parts.next()?.parse::<u32>().ok()?;
+            let command = parts.next()?;
+            // Each helper's socket path embeds the owning main-process pid.
+            (command.contains("mox-stt-helper") && command.contains(&format!("{me}-")))
+                .then_some(pid)
+        })
+        .collect()
 }

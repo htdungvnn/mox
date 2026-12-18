@@ -176,10 +176,7 @@ pub enum HelperMessage {
         heartbeat_ms: u64,
     },
     /// The whisper model is loaded and inference can start.
-    ModelReady {
-        model: String,
-        load_ms: u64,
-    },
+    ModelReady { model: String, load_ms: u64 },
     /// Provisional recognition result.
     Partial(TranscriptMsg),
     /// Finalized recognition result.
@@ -234,7 +231,8 @@ impl Envelope {
 
 /// Encode an envelope into one length-prefixed frame.
 pub fn encode_frame(envelope: &Envelope) -> Result<Vec<u8>, FrameError> {
-    let payload = serde_json::to_vec(envelope).map_err(|error| FrameError::Encode(error.to_string()))?;
+    let payload =
+        serde_json::to_vec(envelope).map_err(|error| FrameError::Encode(error.to_string()))?;
     if payload.len() > MAX_FRAME_BYTES {
         return Err(FrameError::TooLarge {
             len: payload.len(),

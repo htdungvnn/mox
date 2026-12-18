@@ -4,10 +4,7 @@
 //! from the environment or from a shell, so there is no injection surface and
 //! no configuration file a different process could tamper with.
 
-use std::{
-    path::PathBuf,
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 
 /// Options accepted by `mox-stt-helper`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,7 +36,10 @@ impl HelperArgs {
                 "--socket" => socket = Some(PathBuf::from(value("--socket")?)),
                 "--token" => token = Some(value("--token")?),
                 "--idle-timeout-ms" => {
-                    idle_timeout = Duration::from_millis(parse_ms("--idle-timeout-ms", &value("--idle-timeout-ms")?)?);
+                    idle_timeout = Duration::from_millis(parse_ms(
+                        "--idle-timeout-ms",
+                        &value("--idle-timeout-ms")?,
+                    )?);
                 }
                 "--heartbeat-timeout-ms" => {
                     heartbeat_timeout = Duration::from_millis(parse_ms(

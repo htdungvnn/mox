@@ -336,7 +336,11 @@ impl WorkerControl {
     /// The flush command exists for hosts that want to close the current
     /// utterance without stopping capture.
     #[allow(dead_code)]
-    const ALL: [WorkerControl; 3] = [WorkerControl::Pause, WorkerControl::Resume, WorkerControl::Flush];
+    const ALL: [WorkerControl; 3] = [
+        WorkerControl::Pause,
+        WorkerControl::Resume,
+        WorkerControl::Flush,
+    ];
 }
 
 impl SpeechWorker {
@@ -506,7 +510,8 @@ impl WorkerContext {
         control: mpsc::Receiver<WorkerControl>,
         stop: Arc<AtomicBool>,
     ) {
-        self.status.set(SttState::Starting);
+        // The helper has already handshaken and loaded its model by the time
+        // this thread starts; its state is owned by helper events from here.
         let mut last_liveness = Instant::now();
         while !stop.load(Ordering::SeqCst) {
             // Control messages take priority so Pause/Stop are prompt.
@@ -587,9 +592,7 @@ impl WorkerContext {
                 }
                 true
             }
-            HelperEvent::Error {
-                message, fatal, ..
-            } => {
+            HelperEvent::Error { message, fatal, .. } => {
                 if fatal {
                     self.fail(&message);
                     false
@@ -1088,6 +1091,21 @@ impl Runtime {
         if self.worker.is_some() {
             return Ok(());
         }
+        self.start_speech_worker()?;
+        self.start_native_capture()
+    }
+
+    /// Start only the speech side (helper process + worker), without native
+    /// capture. Used when audio is injected from elsewhere, e.g. tests that
+    /// replay a WAV through the exact production pipeline.
+    pub fn start_speech_only(&mut self) -> Result<(), RuntimeError> {
+        if self.worker.is_some() {
+            return Ok(());
+        }
+        self.start_speech_worker()
+    }
+
+    fn start_speech_worker(&mut self) -> Result<(), RuntimeError> {
         let session = self.session.as_ref().ok_or(RuntimeError::NoSession)?;
         let session_id = session.id().clone();
         let publisher = match self.bridge.as_ref() {
@@ -1159,13 +1177,31 @@ impl Runtime {
             .spawn(move || context.run(receiver, control_receiver, worker_stop))
             .map_err(|error| RuntimeError::Stt(error.to_string()))?;
         self.worker = Some(SpeechWorker {
-            sender: Some(sender.clone()),
+            sender: Some(sender),
             control,
             stop,
             handle: Some(handle),
-            dropped: Arc::clone(&dropped),
+            dropped,
         });
+        Ok(())
+    }
 
+    fn start_native_capture(&mut self) -> Result<(), RuntimeError> {
+        let sender = match self
+            .worker
+            .as_ref()
+            .and_then(|worker| worker.sender.as_ref())
+        {
+            Some(sender) => sender.clone(),
+            None => return Ok(()),
+        };
+        let dropped = Arc::clone(
+            &self
+                .worker
+                .as_ref()
+                .map(|worker| Arc::clone(&worker.dropped))
+                .expect("checked"),
+        );
         let sink = Box::new(CaptureSink {
             sender,
             resampler: LinearResampler::new(SampleRate::new(48_000), SampleRate::STT_INPUT),
@@ -1275,6 +1311,42 @@ impl Runtime {
             session.set_browser(BrowserConnectionStatus::Disconnected);
         }
         self.session = None;
+    }
+
+    /// Feed audio into the running speech pipeline as if it came from the
+    /// capture backend (test-only path; it does not claim capture ran).
+    ///
+    /// The samples go through the same resampling sink the native capture
+    /// uses, so the helper sees exactly what it would see in production.
+    pub fn feed_test_audio(
+        &mut self,
+        samples: &[f32],
+        sample_rate: mox_core::SampleRate,
+    ) -> Result<(), RuntimeError> {
+        let worker = self
+            .worker
+            .as_mut()
+            .ok_or_else(|| RuntimeError::Stt("no speech worker is running".to_owned()))?;
+        let Some(sender) = worker.sender.as_ref() else {
+            return Err(RuntimeError::Stt("no speech worker is running".to_owned()));
+        };
+        let mut sink = CaptureSink {
+            sender: sender.clone(),
+            resampler: LinearResampler::new(sample_rate, SampleRate::STT_INPUT),
+            next_start: None,
+            metrics: Arc::clone(&self.metrics),
+            level: Arc::clone(&self.level),
+            dropped: Arc::clone(&worker.dropped),
+        };
+        for (index, chunk) in samples.chunks(1_600).enumerate() {
+            let frame = AudioFrame::new(
+                chunk.to_vec(),
+                sample_rate,
+                Duration::from_secs_f64((index * 1_600) as f64 / f64::from(sample_rate.hz())),
+            );
+            sink.on_frame(frame);
+        }
+        Ok(())
     }
 
     /// Publish a synthetic Instant + Final pair to verify the pipeline

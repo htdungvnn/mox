@@ -202,8 +202,6 @@ fn vad_plus_whisper_produce_ordered_partial_then_final() {
     assert!(total >= 2);
 }
 
-
-
 #[test]
 fn final_subtitle_reaches_the_browser_client() {
     let (Some(model), Some(wav)) = (whisper_model(), speech_wav()) else {
@@ -319,9 +317,6 @@ fn final_subtitle_reaches_the_browser_client() {
     let _ = client.close(None);
     let _ = server.stop();
 }
-
-
-
 
 #[test]
 fn worker_queue_is_bounded_under_slow_inference() {

@@ -14,9 +14,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        mpsc,
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -30,9 +29,9 @@ use mox_core::{
 };
 use mox_stt_ipc::{
     transport::{self, Connection, TransportError},
-    versions_compatible, AudioFrameMsg, ClientMessage, Envelope, HelperErrorKind, HelperMessage,
-    Hello, TranscriptMsg, DEFAULT_HEARTBEAT, DEFAULT_HEARTBEAT_TIMEOUT, DEFAULT_SHUTDOWN_TIMEOUT,
-    DEFAULT_STARTUP_TIMEOUT, MAX_AUDIO_SAMPLES, PROTOCOL_VERSION,
+    versions_compatible, AudioFrameMsg, ClientMessage, Envelope, Hello, HelperErrorKind,
+    HelperMessage, TranscriptMsg, DEFAULT_HEARTBEAT, DEFAULT_HEARTBEAT_TIMEOUT,
+    DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_STARTUP_TIMEOUT, MAX_AUDIO_SAMPLES, PROTOCOL_VERSION,
 };
 
 /// Coarse lifecycle state of the helper, rendered by the UI.
@@ -94,8 +93,14 @@ pub enum HelperEvent {
     State(HelperState),
     Partial(SpeechSegment),
     Final(SpeechSegment),
-    SpeechActivity { active: bool },
-    Error { kind: HelperErrorKind, message: String, fatal: bool },
+    SpeechActivity {
+        active: bool,
+    },
+    Error {
+        kind: HelperErrorKind,
+        message: String,
+        fatal: bool,
+    },
     /// The helper closed the connection or exited.
     Exited,
 }
@@ -176,12 +181,17 @@ impl SttHelperProcess {
         if let Some(dir) = paths.socket_dir.parent() {
             std::fs::create_dir_all(dir).map_err(|error| HelperError::Spawn(error.to_string()))?;
         }
-        transport::prepare_socket_dir(&paths.socket_dir)
+        let token = transport::random_token().map_err(HelperError::Spawn)?;
+        // One socket per helper instance: parallel sessions (and parallel
+        // tests) in the same process must never share a socket path.
+        let instance_dir = paths
+            .socket_dir
+            .join(format!("{}-{}", std::process::id(), &token[..8]));
+        transport::prepare_socket_dir(&instance_dir)
             .map_err(|error| HelperError::Spawn(error.to_string()))?;
-        let socket = transport::socket_path(&paths.socket_dir, std::process::id());
+        let socket = transport::socket_path(&instance_dir, std::process::id());
         transport::validate_socket_path(&socket)
             .map_err(|error| HelperError::Spawn(error.to_string()))?;
-        let token = transport::random_token().map_err(HelperError::Spawn)?;
 
         let mut child = Command::new(&paths.executable)
             .arg("--socket")
@@ -196,7 +206,9 @@ impl SttHelperProcess {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|error| HelperError::Spawn(format!("{}: {error}", paths.executable.display())))?;
+            .map_err(|error| {
+                HelperError::Spawn(format!("{}: {error}", paths.executable.display()))
+            })?;
 
         let deadline = Instant::now() + DEFAULT_STARTUP_TIMEOUT;
         let stream = match transport::connect(&socket, DEFAULT_STARTUP_TIMEOUT) {
@@ -221,11 +233,16 @@ impl SttHelperProcess {
             closed: Arc::new(AtomicBool::new(false)),
             sequence: 0,
         };
+        process.socket_dir = instance_dir;
 
         let handshake = |process: &mut Self| -> Result<(), HelperError> {
             transport::set_read_timeout(
                 &process.stream,
-                Some(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))),
+                Some(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(1)),
+                ),
             )
             .map_err(|error| HelperError::Transport(error.to_string()))?;
             transport::write_envelope(
@@ -240,7 +257,9 @@ impl SttHelperProcess {
             .map_err(|error| HelperError::Transport(error.to_string()))?;
             loop {
                 match transport::read_envelope(&mut process.stream) {
-                    Ok(Envelope::Helper(HelperMessage::HelloAck { protocol_version, .. })) => {
+                    Ok(Envelope::Helper(HelperMessage::HelloAck {
+                        protocol_version, ..
+                    })) => {
                         return if versions_compatible(protocol_version) {
                             Ok(())
                         } else {
@@ -308,9 +327,10 @@ impl SttHelperProcess {
             .map_err(|error| HelperError::Transport(error.to_string()))?;
 
         let (sender, events) = mpsc::channel();
-        let reader_stream = process.stream.try_clone().map_err(|error| {
-            HelperError::Transport(error.to_string())
-        })?;
+        let reader_stream = process
+            .stream
+            .try_clone()
+            .map_err(|error| HelperError::Transport(error.to_string()))?;
         process.reader = Some(
             thread::Builder::new()
                 .name("mox-stt-helper-reader".into())
@@ -389,10 +409,8 @@ impl SttHelperProcess {
     /// Graceful shutdown: ask the helper to exit, wait, then force-kill.
     pub fn shutdown(mut self) {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = transport::write_envelope(
-            &mut self.stream,
-            &Envelope::client(ClientMessage::Shutdown),
-        );
+        let _ =
+            transport::write_envelope(&mut self.stream, &Envelope::client(ClientMessage::Shutdown));
         // Closing stdin also tells the helper its parent is gone.
         drop(self.child.stdin.take());
         let deadline = Instant::now() + DEFAULT_SHUTDOWN_TIMEOUT;

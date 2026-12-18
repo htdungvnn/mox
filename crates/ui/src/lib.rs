@@ -27,4 +27,6 @@ pub use assets::{register_fonts, Assets, Icon};
 pub use models::{JobState, ModelManager, ModelRow};
 pub use runtime::{Runtime, RuntimeError, RuntimeSnapshot};
 pub use setup_window::SetupWindow;
-pub use stt_helper::{HelperError, HelperEvent, HelperPaths, HelperState, SttHelperProcess, HELPER_BACKEND_NAME};
+pub use stt_helper::{
+    HelperError, HelperEvent, HelperPaths, HelperState, SttHelperProcess, HELPER_BACKEND_NAME,
+};

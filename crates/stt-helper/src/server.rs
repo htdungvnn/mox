@@ -27,7 +27,7 @@ use mox_core::{
 use mox_stt::{SileroVad, SttError, WhisperEngine};
 use mox_stt_ipc::{
     transport::{self, Connection, TransportError},
-    versions_compatible, ClientMessage, Envelope, HelperErrorKind, HelperMessage, Hello,
+    versions_compatible, ClientMessage, Envelope, Hello, HelperErrorKind, HelperMessage,
     TranscriptMsg, PROTOCOL_VERSION,
 };
 
@@ -123,10 +123,7 @@ impl Drop for SocketGuard {
     }
 }
 
-fn handshake(
-    stream: &mut Connection,
-    args: &HelperArgs,
-) -> Result<Option<Language>, ServerError> {
+fn handshake(stream: &mut Connection, args: &HelperArgs) -> Result<Option<Language>, ServerError> {
     let request = transport::read_envelope(stream)?;
     let Envelope::Client(ClientMessage::Hello(Hello {
         protocol_version,
@@ -262,7 +259,8 @@ impl Session {
                 }];
             }
         }
-        let audio = mox_core::AudioFrame::new(frame.samples, mox_core::SampleRate::STT_INPUT, start);
+        let audio =
+            mox_core::AudioFrame::new(frame.samples, mox_core::SampleRate::STT_INPUT, start);
         self.audio_timeline_end = Some(audio.end());
 
         let decisions = match vad.process(audio.samples()) {
@@ -384,7 +382,8 @@ fn serve(
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
-        };        let Envelope::Client(message) = envelope else {
+        };
+        let Envelope::Client(message) = envelope else {
             let _ = transport::write_envelope(
                 stream,
                 &Envelope::helper(HelperMessage::Error {

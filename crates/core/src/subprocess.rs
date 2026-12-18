@@ -25,13 +25,24 @@ pub fn executable_name(base: &str) -> String {
 ///
 /// `Mox.app` keeps both binaries in `Contents/MacOS`; the `Contents/Helpers`
 /// location is also accepted so packaging can move the helper later without
-/// changing the supervisor.
+/// changing the supervisor. Cargo puts test executables in nested
+/// `target/<profile>/build/<crate>/<hash>/out` directories, so ancestor
+/// directories of the running executable are searched as well.
 pub fn sibling_executable_candidates(current_exe: &Path, name: &str) -> Vec<PathBuf> {
     let Some(dir) = current_exe.parent() else {
         return Vec::new();
     };
-    vec![dir.join(name), dir.join("Helpers").join(name)]
+    let mut candidates = vec![dir.join(name), dir.join("Helpers").join(name)];
+    for ancestor in dir.ancestors().skip(1).take(MAX_ANCESTOR_DEPTH) {
+        candidates.push(ancestor.join(name));
+        candidates.push(ancestor.join("Helpers").join(name));
+    }
+    candidates
 }
+
+/// How far up from the executable's directory to look (covers the nested
+/// cargo test layout without walking to the filesystem root).
+const MAX_ANCESTOR_DEPTH: usize = 6;
 
 /// First existing candidate for the helper next to `current_exe`.
 ///

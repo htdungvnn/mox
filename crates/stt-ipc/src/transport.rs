@@ -133,7 +133,7 @@ mod unix {
         time::Duration,
     };
 
-    use super::{restrict_permissions, read_envelope, write_envelope, TransportError};
+    use super::{read_envelope, restrict_permissions, write_envelope, TransportError};
     use crate::Envelope;
 
     /// Owner-only socket.
@@ -164,7 +164,10 @@ mod unix {
     }
 
     /// Wait for one client within `timeout`.
-    pub fn accept(listener: &UnixListener, timeout: Duration) -> Result<UnixStream, TransportError> {
+    pub fn accept(
+        listener: &UnixListener,
+        timeout: Duration,
+    ) -> Result<UnixStream, TransportError> {
         listener.set_nonblocking(true)?;
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -185,7 +188,10 @@ mod unix {
     }
 
     /// Blocking handshake exchange used by tests and simple peers.
-    pub fn exchange(stream: &mut UnixStream, request: &Envelope) -> Result<Envelope, TransportError> {
+    pub fn exchange(
+        stream: &mut UnixStream,
+        request: &Envelope,
+    ) -> Result<Envelope, TransportError> {
         write_envelope(stream, request)?;
         read_envelope(stream)
     }
@@ -239,7 +245,7 @@ pub fn tokens_match(expected: &str, presented: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ClientMessage, HelperMessage, Hello, PROTOCOL_VERSION};
+    use crate::{ClientMessage, Hello, HelperMessage, PROTOCOL_VERSION};
 
     #[test]
     fn token_hex_is_64_chars_and_random() {
@@ -303,8 +309,7 @@ mod tests {
             )
             .expect("write");
         });
-        let mut client =
-            connect(&path_clone, std::time::Duration::from_secs(5)).expect("connect");
+        let mut client = connect(&path_clone, std::time::Duration::from_secs(5)).expect("connect");
         let request = Envelope::client(ClientMessage::Hello(Hello {
             protocol_version: PROTOCOL_VERSION,
             auth_token: "t".into(),
@@ -329,9 +334,6 @@ mod tests {
         let (a, b) = std::os::unix::net::UnixStream::pair().expect("pair");
         drop(b);
         let mut a = a;
-        assert!(matches!(
-            read_envelope(&mut a),
-            Err(TransportError::Closed)
-        ));
+        assert!(matches!(read_envelope(&mut a), Err(TransportError::Closed)));
     }
 }
