@@ -1,0 +1,78 @@
+name: "⚡ Performance Issue"
+description: Report latency, CPU, memory, or throughput problems.
+title: "[Performance]: "
+labels: ["performance"]
+
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Audio Capture
+        - Silero VAD
+        - Whisper STT
+        - Qwen Translation
+        - STT Helper / IPC
+        - Browser Extension
+        - Application Startup
+        - Memory Usage
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Performance Problem
+      description: Describe the slowdown or regression.
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware
+      placeholder: MacBook Pro M1 Pro, 16GB RAM
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: AI Models
+      placeholder: Whisper Tiny / Qwen 1.5B Q4
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Performance Measurements
+      placeholder: |
+        CPU usage:
+        Memory usage:
+        Audio duration:
+        STT latency:
+        Translation latency:
+        Real-time factor:
+        Queue backlog:
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction Steps
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Profiling Results
+      render: shell
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I removed sensitive information.
+          required: true
