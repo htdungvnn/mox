@@ -15,7 +15,15 @@ use mox_stt_ipc::{
     transport, AudioFrameMsg, ClientMessage, Envelope, Hello, HelperMessage, PROTOCOL_VERSION,
 };
 
+/// Heavy real-model tests are opt-in: set `MOX_RUN_HEAVY_TESTS=1`.
+fn heavy_tests_enabled() -> bool {
+    std::env::var_os("MOX_RUN_HEAVY_TESTS").is_some_and(|v| v == "1")
+}
+
 fn env_path(name: &str) -> Option<PathBuf> {
+    if !heavy_tests_enabled() {
+        return None;
+    }
     std::env::var_os(name).map(PathBuf::from)
 }
 

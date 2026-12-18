@@ -19,6 +19,11 @@ use std::{
 use mox_core::{AudioFrame, AudioFrameSink, AudioSource};
 use mox_platform_macos::{backend_for, start_capture};
 
+fn real_capture_probe() -> bool {
+    // Heavy capture probe: opt in with MOX_RUN_HEAVY_TESTS=1.
+    std::env::var_os("MOX_RUN_HEAVY_TESTS").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 #[derive(Default)]
 struct PeakSink {
     peak_bits: Arc<AtomicU64>,
@@ -71,6 +76,10 @@ fn probe(source: AudioSource, wav: &PathBuf) -> f32 {
 
 #[test]
 fn capture_delivers_nonsilent_audio() {
+    if !real_capture_probe() {
+        eprintln!("skipping: set MOX_RUN_HEAVY_TESTS=1 and MOX_CAPTURE_WAV");
+        return;
+    }
     let Some(wav) = std::env::var_os("MOX_CAPTURE_WAV").map(PathBuf::from) else {
         eprintln!("skipping: set MOX_CAPTURE_WAV");
         return;
@@ -86,6 +95,10 @@ fn capture_delivers_nonsilent_audio() {
 
 #[test]
 fn runtime_capture_produces_translated_subtitles_when_permitted() {
+    if !real_capture_probe() {
+        eprintln!("skipping: set MOX_RUN_HEAVY_TESTS=1 and MOX_CAPTURE_WAV");
+        return;
+    }
     let Some(wav) = std::env::var_os("MOX_CAPTURE_WAV").map(PathBuf::from) else {
         eprintln!("skipping: set MOX_CAPTURE_WAV");
         return;
