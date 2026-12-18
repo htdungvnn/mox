@@ -21,7 +21,16 @@ use mox_core::{
 };
 use mox_translator::{percentile_ms, CancelToken, QwenEngine, QwenParams};
 
+/// Real-model tests are opt-in: set `MOX_RUN_HEAVY_TESTS=1` (the default
+/// suite must stay fast). Model paths alone no longer trigger inference.
+fn heavy_tests_enabled() -> bool {
+    std::env::var_os("MOX_RUN_HEAVY_TESTS").is_some_and(|v| v == "1")
+}
+
 fn qwen_model() -> Option<PathBuf> {
+    if !heavy_tests_enabled() {
+        return None;
+    }
     std::env::var_os("MOX_QWEN_MODEL").map(PathBuf::from)
 }
 
@@ -30,7 +39,9 @@ macro_rules! require_model {
         match qwen_model() {
             Some(model) => model,
             None => {
-                eprintln!("skipping: set MOX_QWEN_MODEL to a Qwen2.5 Instruct GGUF");
+                eprintln!(
+                    "skipping: set MOX_RUN_HEAVY_TESTS=1 and MOX_QWEN_MODEL to a Qwen2.5 Instruct GGUF"
+                );
                 return;
             }
         }

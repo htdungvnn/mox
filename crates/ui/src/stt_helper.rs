@@ -34,6 +34,10 @@ use mox_stt_ipc::{
     DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_STARTUP_TIMEOUT, MAX_AUDIO_SAMPLES, PROTOCOL_VERSION,
 };
 
+/// Longest a single audio block may take to reach the helper. The helper
+/// reads continuously, so this only fires for a wedged peer.
+const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Coarse lifecycle state of the helper, rendered by the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelperState {
@@ -83,6 +87,8 @@ pub enum HelperError {
     Crashed,
     #[error("the STT helper connection failed: {0}")]
     Transport(String),
+    #[error("the STT helper did not accept an audio block in time; it was dropped")]
+    AudioDropped,
     #[error("no STT model path was provided")]
     NoModel,
 }
@@ -325,6 +331,11 @@ impl SttHelperProcess {
         }
         transport::set_read_timeout(&process.stream, None)
             .map_err(|error| HelperError::Transport(error.to_string()))?;
+        // Bound the audio write: with the helper reading continuously this
+        // never triggers in practice, but a wedged peer must not hang the
+        // worker thread forever. A timed-out block is dropped and counted.
+        transport::set_write_timeout(&process.stream, Some(AUDIO_WRITE_TIMEOUT))
+            .map_err(|error| HelperError::Transport(error.to_string()))?;
 
         let (sender, events) = mpsc::channel();
         let reader_stream = process
@@ -360,6 +371,10 @@ impl SttHelperProcess {
     }
 
     /// Stream one 16 kHz audio block to the helper.
+    ///
+    /// A full write timeout means the helper is not consuming audio: the
+    /// block is reported as dropped (the caller counts it) instead of
+    /// stalling the worker, and the session keeps running.
     pub fn send_audio(&mut self, frame: &AudioFrame) -> Result<(), HelperError> {
         if frame.sample_rate() != SampleRate::STT_INPUT || frame.len() > MAX_AUDIO_SAMPLES {
             return Err(HelperError::Transport(
@@ -373,7 +388,16 @@ impl SttHelperProcess {
             samples: frame.samples().to_vec(),
         });
         self.sequence += 1;
-        self.send(&message)
+        match self.send(&message) {
+            Err(HelperError::Transport(detail))
+                if detail.contains("Resource temporarily unavailable")
+                    || detail.contains("timed out")
+                    || detail.contains("WouldBlock") =>
+            {
+                Err(HelperError::AudioDropped)
+            }
+            other => other,
+        }
     }
 
     pub fn pause(&mut self) -> Result<(), HelperError> {

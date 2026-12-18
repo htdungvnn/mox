@@ -42,6 +42,11 @@ fn connect(address: SocketAddr, origin: Option<&str>) -> Result<Client, tungsten
             .insert("Origin", origin.parse().unwrap());
     }
     let (client, _response) = tungstenite::connect(request)?;
+    // Bound every read: a server that stops replying must fail the test
+    // instead of blocking the suite forever (this hung for 18+ minutes).
+    if let tungstenite::stream::MaybeTlsStream::Plain(stream) = &client.get_ref() {
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    }
     Ok(client)
 }
 
@@ -50,7 +55,10 @@ fn read_json(client: &mut Client) -> Option<ServerToClient> {
         match client.read() {
             Ok(Message::Text(text)) => return parse_server_message(text.as_bytes()).ok(),
             Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_)) => continue,
-            Ok(Message::Close(_)) | Err(_) => return None,
+            Ok(Message::Close(_)) => return None,
+            // A timed-out read is a test failure, not an end of stream:
+            // return None so the caller's expect() reports it.
+            Err(_) => return None,
             Ok(_) => continue,
         }
     }
@@ -308,7 +316,6 @@ fn reconnecting_client_repairs_after_server_restart() {
     let code = "MOX-RCON";
     let mut server = start_server(code);
     let address = server.address().expect("address");
-    let port = address.port();
 
     let mut client = connect(address, Some("chrome-extension://abcdef")).expect("handshake");
     client.send(Message::text(hello(code))).expect("hello");
@@ -317,18 +324,9 @@ fn reconnecting_client_repairs_after_server_restart() {
     drop(client);
 
     server.stop().expect("stop");
-    // Restart on the same port (best effort: the OS may reuse it immediately).
-    let mut restarted = BridgeServer::new(
-        BridgeConfig {
-            port,
-            ..BridgeConfig::default()
-        },
-        PairingSecret::for_test(code),
-    );
-    if restarted.start().is_err() {
-        // Port still in TIME_WAIT on some systems; a fresh port proves the same path.
-        restarted = start_server(code);
-    }
+    // A fresh ephemeral port: the point is reconnecting to a restarted server,
+    // not port reuse, and reusing a fixed port races other parallel tests.
+    let mut restarted = start_server(code);
     let new_address = restarted.address().expect("address");
     let mut client = connect(new_address, Some("chrome-extension://abcdef")).expect("reconnect");
     client

@@ -30,11 +30,23 @@ use mox_local_bridge::{
 use mox_stt::{detect_runs, SileroVad, WhisperEngine};
 use tungstenite::{client::IntoClientRequest, Message};
 
+/// Real-model tests are opt-in: set `MOX_RUN_HEAVY_TESTS=1` (the default
+/// suite must stay fast). Model paths alone no longer trigger inference.
+fn heavy_tests_enabled() -> bool {
+    std::env::var_os("MOX_RUN_HEAVY_TESTS").is_some_and(|v| v == "1")
+}
+
 fn whisper_model() -> Option<PathBuf> {
+    if !heavy_tests_enabled() {
+        return None;
+    }
     std::env::var_os("MOX_WHISPER_MODEL").map(PathBuf::from)
 }
 
 fn speech_wav() -> Option<PathBuf> {
+    if !heavy_tests_enabled() {
+        return None;
+    }
     std::env::var_os("MOX_SPEECH_WAV").map(PathBuf::from)
 }
 

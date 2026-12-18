@@ -27,7 +27,11 @@ use mox_local_bridge::protocol::{
 use mox_ui::Runtime;
 use tungstenite::{client::IntoClientRequest, Message};
 
+/// Heavy real-model tests are opt-in: set `MOX_RUN_HEAVY_TESTS=1`.
 fn env_path(name: &str) -> Option<PathBuf> {
+    if std::env::var_os("MOX_RUN_HEAVY_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
     std::env::var_os(name).map(PathBuf::from)
 }
 

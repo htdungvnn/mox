@@ -146,6 +146,11 @@ impl SpeechSegmenter {
         self.raw_start.is_some()
     }
 
+    /// Source-relative start of the open run's raw speech, if one is open.
+    pub fn current_run_start(&self) -> Option<Duration> {
+        self.raw_start.map(|start| self.samples_to_duration(start))
+    }
+
     /// Source-relative time of the next sample to be consumed.
     pub fn position(&self) -> Duration {
         self.samples_to_duration(self.cursor)

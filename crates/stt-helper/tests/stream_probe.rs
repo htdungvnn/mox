@@ -33,6 +33,11 @@ fn frames(samples: &[f32], frame: usize) -> impl Iterator<Item = AudioFrame> + '
 
 #[test]
 fn speech_wav_produces_a_final() {
+    // Heavy real-model probe: opt in with MOX_RUN_HEAVY_TESTS=1.
+    if std::env::var_os("MOX_RUN_HEAVY_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        eprintln!("skipping: set MOX_RUN_HEAVY_TESTS=1 and MOX_SPEECH_WAV");
+        return;
+    }
     let Some(wav) = std::env::var_os("MOX_SPEECH_WAV").map(std::path::PathBuf::from) else {
         eprintln!("skipping: set MOX_SPEECH_WAV");
         return;

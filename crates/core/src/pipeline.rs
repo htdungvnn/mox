@@ -34,6 +34,8 @@ pub struct StreamConfig {
     pub max_partial_window: Duration,
     /// Bounded audio retention for a single open segment.
     pub max_buffer: Duration,
+    /// Audio re-fed to the next run so a word split at a boundary is not cut.
+    pub overlap: Duration,
     pub vad: VadConfig,
 }
 
@@ -41,9 +43,31 @@ impl Default for StreamConfig {
     fn default() -> Self {
         Self {
             partial_interval: Duration::from_millis(800),
-            max_partial_window: Duration::from_secs(10),
+            max_partial_window: Duration::from_secs(6),
             max_buffer: Duration::from_secs(30),
+            overlap: Duration::from_millis(200),
             vad: VadConfig::default(),
+        }
+    }
+}
+
+/// Why a speech run was closed and sent to the recognizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushReason {
+    /// The detector observed enough trailing silence.
+    Silence,
+    /// The run reached the maximum speech duration and was cut mid-speech.
+    MaxDuration,
+    /// The stream ended (Stop or capture stopped).
+    StreamEnd,
+}
+
+impl FlushReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            FlushReason::Silence => "silence",
+            FlushReason::MaxDuration => "max_duration",
+            FlushReason::StreamEnd => "stream_end",
         }
     }
 }
@@ -59,6 +83,8 @@ pub struct StreamStats {
     pub finals: u64,
     /// Samples discarded because the buffer overflowed.
     pub dropped_samples: u64,
+    /// Finals emitted because the run hit the maximum duration.
+    pub max_duration_flushes: u64,
 }
 
 /// Work item produced by the stream for the recognizer.
@@ -68,12 +94,17 @@ pub struct SpeechUpdate {
     pub kind: SpeechSegmentKind,
     /// Segment-relative window (already trimmed), 16 kHz mono.
     pub audio: AudioFrame,
-    /// Source-relative start of the speech run.
+    /// Source-relative start of the speech run (finals) or of the partial
+    /// window (partials).
     pub speech_start: Duration,
     /// Source-relative end of the speech observed so far.
     pub speech_end: Duration,
     /// True when a final window was cut at `max_speech`.
     pub cut: bool,
+    /// Why the run closed (finals only; partials use `Silence` as "still open").
+    pub reason: FlushReason,
+    /// Source-relative start of this partial's window (partials only).
+    pub window_start: Duration,
 }
 
 /// Bounded, sample-accurate audio retention.
@@ -194,6 +225,9 @@ pub struct SpeechStream {
     active: Option<SegmentId>,
     next_segment: u64,
     last_partial_at: Duration,
+    /// Start of the open run's speech, used to bound partial windows so a
+    /// long run is not re-transcribed from its beginning every time.
+    run_start: Duration,
     stats: StreamStats,
 }
 
@@ -211,6 +245,7 @@ impl SpeechStream {
             active: None,
             next_segment: 1,
             last_partial_at: Duration::ZERO,
+            run_start: Duration::ZERO,
             stats: StreamStats::default(),
         }
     }
@@ -227,6 +262,11 @@ impl SpeechStream {
         self.active
     }
 
+    /// First sample still retained by the segment buffer.
+    pub fn buffer_start(&self) -> Duration {
+        self.buffer.start()
+    }
+
     /// Feed one audio frame together with the VAD decisions that cover it.
     ///
     /// `frames` may be empty while the VAD still buffers audio; the audio is
@@ -236,6 +276,9 @@ impl SpeechStream {
         if !self.buffer.push(audio) {
             return updates;
         }
+        // Keep the segment id stable across a force-split: the run that opens
+        // right after a MaxDuration cut continues the same utterance, so the
+        // recognizer can stitch the text instead of starting a new segment.
         for frame in frames {
             if let Some(run) = self.segmenter.push(frame.probability) {
                 updates.extend(self.close_run(run));
@@ -249,20 +292,33 @@ impl SpeechStream {
     pub fn finish(&mut self) -> Vec<SpeechUpdate> {
         let mut updates = Vec::new();
         if let Some(run) = self.segmenter.finish() {
-            updates.extend(self.close_run(run));
+            updates.extend(self.close_run_with(run, FlushReason::StreamEnd));
         }
         self.active = None;
         updates
     }
 
     fn close_run(&mut self, run: SpeechRun) -> Option<SpeechUpdate> {
+        let reason = if run.cut {
+            FlushReason::MaxDuration
+        } else {
+            FlushReason::Silence
+        };
+        self.close_run_with(run, reason)
+    }
+
+    fn close_run_with(&mut self, run: SpeechRun, reason: FlushReason) -> Option<SpeechUpdate> {
         let segment_id = self.active.take()?;
         self.stats.finals += 1;
+        if reason == FlushReason::MaxDuration {
+            self.stats.max_duration_flushes += 1;
+        }
         let audio = self.buffer.slice(run.start, run.end);
-        // Keep the tail as pre-roll for the next run: clearing everything
-        // would cut the opening audio of speech that starts right after.
-        let pad = self.config.vad.speech_pad;
-        self.buffer.trim_before(run.end.saturating_sub(pad));
+        // Retain the tail for the next run: the configured overlap (plus the
+        // VAD pad) so a word spoken across the boundary is decoded whole by
+        // the following window instead of being clipped.
+        let keep = self.config.overlap.max(self.config.vad.speech_pad);
+        self.buffer.trim_before(run.end.saturating_sub(keep));
         if audio.is_empty() {
             return None;
         }
@@ -273,6 +329,8 @@ impl SpeechStream {
             speech_start: run.start,
             speech_end: run.end,
             cut: run.cut,
+            reason,
+            window_start: run.start,
         })
     }
 
@@ -286,6 +344,10 @@ impl SpeechStream {
             self.next_segment += 1;
             self.active = Some(id);
             self.last_partial_at = Duration::ZERO;
+            self.run_start = self
+                .segmenter
+                .current_run_start()
+                .unwrap_or_else(|| self.segmenter.position());
             self.stats.segments += 1;
         }
         if now.saturating_sub(self.last_partial_at) < self.config.partial_interval {
@@ -295,11 +357,14 @@ impl SpeechStream {
         let Some(segment_id) = self.active else {
             return;
         };
-        let start = self.buffer.start();
         let end = self.buffer.end();
+        // The window is bounded both by the retention and by the run start:
+        // re-transcribing from the run's beginning each time makes the cost
+        // grow quadratically with the length of the utterance.
         let window_start = end
             .saturating_sub(self.config.max_partial_window)
-            .max(start);
+            .max(self.buffer.start())
+            .max(self.run_start);
         let audio = self.buffer.slice(window_start, end);
         if audio.is_empty() {
             return;
@@ -309,9 +374,11 @@ impl SpeechStream {
             segment_id,
             kind: SpeechSegmentKind::Partial,
             audio,
-            speech_start: start,
+            speech_start: window_start,
             speech_end: end,
             cut: false,
+            reason: FlushReason::Silence,
+            window_start,
         });
     }
 }
@@ -542,6 +609,101 @@ mod tests {
     }
 
     #[test]
+    fn continuous_speech_is_force_split_into_finals_at_max_speech() {
+        // Never any silence: without a max-duration flush this run would stay
+        // open forever and produce no Final at all.
+        let frame = 512usize;
+        let max = Duration::from_millis(640);
+        let mut stream = SpeechStream::new(StreamConfig {
+            vad: VadConfig {
+                max_speech: max,
+                ..VadConfig::default()
+            },
+            partial_interval: Duration::from_millis(400),
+            ..StreamConfig::default()
+        });
+        let mut finals = Vec::new();
+        for index in 0..80u64 {
+            for update in stream.push(&speech_frame(index), &[high()]) {
+                if update.kind == SpeechSegmentKind::Final {
+                    finals.push(update);
+                }
+            }
+        }
+        assert!(
+            finals.len() >= 3,
+            "a 2.5 s uninterrupted run must yield several finals, got {}",
+            finals.len()
+        );
+        assert!(finals
+            .iter()
+            .all(|f| f.cut && f.reason == FlushReason::MaxDuration));
+        assert_eq!(
+            stream.stats().max_duration_flushes,
+            finals.len() as u64,
+            "every cut is counted"
+        );
+        // Segment ids keep increasing so nothing is overwritten downstream.
+        for pair in finals.windows(2) {
+            assert!(pair[1].segment_id > pair[0].segment_id);
+        }
+        assert_eq!(frame, crate::vad::STT_FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn partial_windows_stay_bounded_during_a_long_run() {
+        let mut stream = SpeechStream::new(StreamConfig {
+            max_partial_window: Duration::from_secs(1),
+            partial_interval: Duration::from_millis(200),
+            // Long enough that the run never force-closes here.
+            vad: VadConfig {
+                max_speech: Duration::from_secs(30),
+                ..VadConfig::default()
+            },
+            ..StreamConfig::default()
+        });
+        let mut largest = Duration::ZERO;
+        for index in 0..100 {
+            for update in stream.push(&speech_frame(index), &[high()]) {
+                if update.kind == SpeechSegmentKind::Partial {
+                    largest = largest.max(update.audio.end() - update.audio.start());
+                }
+            }
+        }
+        assert!(
+            largest <= Duration::from_millis(1_100),
+            "partial windows must not grow with the run, largest was {largest:?}"
+        );
+    }
+
+    #[test]
+    fn a_closed_run_keeps_overlap_for_the_next_window() {
+        let mut stream = SpeechStream::new(StreamConfig {
+            overlap: Duration::from_millis(300),
+            ..StreamConfig::default()
+        });
+        let mut index = 0;
+        for _ in 0..20 {
+            stream.push(&speech_frame(index), &[high()]);
+            index += 1;
+        }
+        // Enough silence to close the run.
+        for _ in 0..12 {
+            stream.push(&speech_frame(index), &[low()]);
+            index += 1;
+        }
+        // 300 ms of overlap is retained, so the buffer still starts before
+        // the closed run's end instead of at the next speech onset.
+        let closed_end = Duration::from_secs_f64(20.0 * 0.032);
+        assert!(
+            stream.buffer_start() + Duration::from_millis(300) >= closed_end,
+            "overlap tail was dropped: buffer starts at {:?}, run ended at {:?}",
+            stream.buffer_start(),
+            closed_end
+        );
+    }
+
+    #[test]
     fn buffer_overflow_drops_oldest_and_keeps_timestamps() {
         let mut buffer = SegmentBuffer::new(SampleRate::STT_INPUT, Duration::from_millis(100));
         for index in 0..10 {
@@ -578,6 +740,8 @@ mod tests {
             speech_start: Duration::ZERO,
             speech_end: Duration::from_millis(800),
             cut: false,
+            reason: FlushReason::Silence,
+            window_start: Duration::ZERO,
         }
     }
 

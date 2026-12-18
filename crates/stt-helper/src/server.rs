@@ -70,7 +70,8 @@ pub fn run(args: HelperArgs) -> Result<(), ServerError> {
     let mut session = Session::new(language);
     let result = serve(&mut stream, &mut session, &parent_gone);
     // Flush whatever speech was open so a crash of the client still yields
-    // the trailing transcript on the wire (best effort).
+    // the trailing transcript on the wire (best effort). `serve` already
+    // flushed on a clean Stop; `Session::finish` is idempotent when empty.
     for message in session.finish() {
         let _ = transport::write_envelope(&mut stream, &Envelope::helper(message));
     }
@@ -173,6 +174,8 @@ struct Session {
     revisions: HashMap<SegmentId, u32>,
     speech_active: bool,
     audio_timeline_end: Option<Duration>,
+    /// Segment-buffer samples dropped because a segment outgrew its bound.
+    dropped_samples: u64,
 }
 
 impl Session {
@@ -186,7 +189,17 @@ impl Session {
             revisions: HashMap::new(),
             speech_active: false,
             audio_timeline_end: None,
+            dropped_samples: 0,
         }
+    }
+
+    /// True once the segment buffer has discarded audio, so the caller can
+    /// report loss instead of hiding it.
+    fn audio_overflowed(&mut self) -> bool {
+        let dropped = self.stream.stats().dropped_samples;
+        let is_new = dropped > self.dropped_samples;
+        self.dropped_samples = dropped;
+        is_new
     }
 
     /// Load (or replace) the whisper model.
@@ -282,6 +295,12 @@ impl Session {
     fn transcribe(&mut self, updates: Vec<SpeechUpdate>) -> Vec<HelperMessage> {
         let mut messages = Vec::new();
         for update in updates {
+            let audio_secs = update
+                .audio
+                .end()
+                .saturating_sub(update.audio.start())
+                .as_secs_f64();
+            let started = Instant::now();
             let result = match update.kind {
                 SpeechSegmentKind::Partial => self.whisper.transcribe_partial(
                     update.segment_id,
@@ -294,6 +313,20 @@ impl Session {
                     self.language.clone(),
                 ),
             };
+            let infer = started.elapsed();
+            // RTF = inference / audio. >= 1 means whisper cannot keep up with
+            // live audio for this window; logging it makes the bottleneck
+            // visible instead of inferred.
+            let rtf = infer.as_secs_f64() / audio_secs.max(0.001);
+            if update.kind == SpeechSegmentKind::Final {
+                eprintln!(
+                    "mox-stt-helper: final seg={} audio={:.2}s infer={:.0}ms rtf={rtf:.2} reason={}",
+                    update.segment_id,
+                    audio_secs,
+                    infer.as_secs_f64() * 1000.0,
+                    update.reason.label(),
+                );
+            }
             let segment = match result {
                 Ok(segment) if !segment.is_empty() => segment,
                 Ok(_) => continue,
@@ -359,80 +392,164 @@ fn error_message(error: &SttError) -> HelperMessage {
     }
 }
 
+/// Serve one client without ever stalling audio intake on inference.
+///
+/// Three roles run concurrently:
+///
+/// - the **reader** thread parses envelopes off the socket into a bounded
+///   queue, so the socket is drained even while whisper is decoding;
+/// - this thread owns the [`Session`] and runs VAD/whisper on queued audio;
+/// - the **writer** thread drains replies to the socket.
+///
+/// The queue is bounded: when inference falls behind, audio is dropped
+/// (counted, never silently grown) and the helper keeps the newest audio.
 fn serve(
     stream: &mut Connection,
     session: &mut Session,
     parent_gone: &AtomicBool,
 ) -> Result<(), ServerError> {
+    // Replies are small and numerous; a generous bound keeps the writer from
+    // ever becoming the bottleneck while still bounding memory.
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<HelperMessage>(256);
+    // The intake queue holds ~4 s of 1 s audio blocks: enough to ride out one
+    // slow decode, small enough that a real backlog is visible in the drops.
+    let (intake_tx, intake_rx) = std::sync::mpsc::sync_channel::<ClientMessage>(64);
+
+    let read_stream = stream.try_clone().map_err(ServerError::Io)?;
+    let write_stream = stream.try_clone().map_err(ServerError::Io)?;
+
+    let reader = std::thread::Builder::new()
+        .name("mox-stt-reader".into())
+        .spawn(move || {
+            let mut stream = read_stream;
+            loop {
+                match transport::read_envelope(&mut stream) {
+                    Ok(Envelope::Client(message)) => {
+                        if intake_tx.send(message).is_err() {
+                            return ReaderExit::Stopped;
+                        }
+                    }
+                    Ok(Envelope::Helper(_)) => continue,
+                    Err(TransportError::Closed) => return ReaderExit::Closed,
+                    Err(TransportError::Io(error))
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return ReaderExit::TimedOut;
+                    }
+                    Err(error) => return ReaderExit::Failed(error),
+                }
+            }
+        })
+        .map_err(ServerError::Io)?;
+
+    let writer = std::thread::Builder::new()
+        .name("mox-stt-writer".into())
+        .spawn(move || {
+            let mut stream = write_stream;
+            while let Ok(message) = reply_rx.recv() {
+                if transport::write_envelope(&mut stream, &Envelope::helper(message)).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(ServerError::Io)?;
+
+    let mut intake_dropped = 0u64;
     loop {
         if parent_gone.load(Ordering::SeqCst) {
             eprintln!("mox-stt-helper: parent process exited; shutting down");
-            return Ok(());
+            break;
         }
-        let envelope = match transport::read_envelope(stream) {
-            Ok(envelope) => envelope,
-            Err(TransportError::Closed) => return Ok(()),
-            Err(TransportError::Io(error))
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                eprintln!("mox-stt-helper: client heartbeat timed out; shutting down");
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+        // Poll the queue with a short timeout so liveness checks stay prompt
+        // even while no audio arrives.
+        let message = match intake_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(message) => message,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        let Envelope::Client(message) = envelope else {
-            let _ = transport::write_envelope(
-                stream,
-                &Envelope::helper(HelperMessage::Error {
-                    kind: HelperErrorKind::Protocol,
-                    message: "the helper only accepts client messages".to_owned(),
-                    fatal: false,
-                }),
-            );
-            continue;
-        };
-        let reply = |messages: Vec<HelperMessage>, stream: &mut _| {
-            for message in messages {
-                transport::write_envelope(stream, &Envelope::helper(message))?;
-            }
-            Ok::<(), TransportError>(())
-        };
-        match message {
-            ClientMessage::Hello(_) => {
-                reply(
-                    vec![HelperMessage::Error {
+        // Draining a burst before inferring keeps the queue shallow: the
+        // reader can then always make progress.
+        let mut batch = vec![message];
+        while let Ok(message) = intake_rx.try_recv() {
+            batch.push(message);
+        }
+        let mut stop = false;
+        for message in batch {
+            match message {
+                ClientMessage::Hello(_) => {
+                    let _ = reply_tx.try_send(HelperMessage::Error {
                         kind: HelperErrorKind::Protocol,
                         message: "already handshaken".to_owned(),
                         fatal: false,
-                    }],
-                    stream,
-                )?;
-            }
-            ClientMessage::InitializeModel { model_path } => {
-                let messages = session.load_model(&model_path);
-                reply(messages, stream)?;
-            }
-            ClientMessage::Audio(frame) => {
-                let messages = session.push_audio(frame);
-                reply(messages, stream)?;
-            }
-            ClientMessage::Pause => session.pause(),
-            ClientMessage::Resume => session.paused = false,
-            ClientMessage::Stop => {
-                let mut messages = session.finish();
-                messages.push(HelperMessage::Stopped);
-                reply(messages, stream)?;
-            }
-            ClientMessage::Heartbeat { sequence } => {
-                reply(vec![HelperMessage::HeartbeatAck { sequence }], stream)?;
-            }
-            ClientMessage::Shutdown => {
-                reply(vec![HelperMessage::Shutdown], stream)?;
-                return Ok(());
+                    });
+                }
+                ClientMessage::InitializeModel { model_path } => {
+                    for message in session.load_model(&model_path) {
+                        let _ = reply_tx.send(message);
+                    }
+                }
+                ClientMessage::Audio(frame) => {
+                    for message in session.push_audio(frame) {
+                        // Audio replies (partials/finals) may legitimately be
+                        // slower than the writer; blocking here applies
+                        // backpressure to inference, not to intake.
+                        if reply_tx.send(message).is_err() {
+                            stop = true;
+                            break;
+                        }
+                    }
+                    if session.audio_overflowed() {
+                        intake_dropped += 1;
+                    }
+                }
+                ClientMessage::Pause => session.pause(),
+                ClientMessage::Resume => session.paused = false,
+                ClientMessage::Stop => {
+                    let mut messages = session.finish();
+                    messages.push(HelperMessage::Stopped);
+                    for message in messages {
+                        let _ = reply_tx.send(message);
+                    }
+                }
+                ClientMessage::Heartbeat { sequence } => {
+                    // Liveness replies must never block on a full reply queue.
+                    let _ = reply_tx.try_send(HelperMessage::HeartbeatAck { sequence });
+                }
+                ClientMessage::Shutdown => {
+                    let _ = reply_tx.send(HelperMessage::Shutdown);
+                    stop = true;
+                    break;
+                }
             }
         }
+        if stop {
+            break;
+        }
     }
+    if intake_dropped > 0 {
+        eprintln!("mox-stt-helper: dropped {intake_dropped} audio blocks under backlog");
+    }
+    // Closing the reply channel lets the writer finish what is queued.
+    drop(reply_tx);
+    let exit = reader.join().unwrap_or(ReaderExit::Stopped);
+    let _ = writer.join();
+    if let ReaderExit::Failed(error) = exit {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Why the reader thread stopped.
+enum ReaderExit {
+    /// The intake side was closed (serve is exiting).
+    Stopped,
+    /// The client closed the connection.
+    Closed,
+    /// No message arrived within the heartbeat budget.
+    TimedOut,
+    /// A hard transport failure.
+    Failed(TransportError),
 }

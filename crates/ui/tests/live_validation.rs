@@ -28,6 +28,11 @@ use tungstenite::{client::IntoClientRequest, Message};
 
 #[test]
 fn live_capture_produces_translated_subtitles() {
+    // Heavy end-to-end validation: opt in with MOX_RUN_HEAVY_TESTS=1.
+    if std::env::var_os("MOX_RUN_HEAVY_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        eprintln!("skipping: set MOX_RUN_HEAVY_TESTS=1, MOX_MODEL_DIR and MOX_LIVE_AUDIO_WAV");
+        return;
+    }
     let (Some(root), Some(wav)) = (
         std::env::var_os("MOX_MODEL_DIR").map(PathBuf::from),
         std::env::var_os("MOX_LIVE_AUDIO_WAV").map(PathBuf::from),

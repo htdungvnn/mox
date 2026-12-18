@@ -217,6 +217,14 @@ pub fn set_read_timeout(
     connection.set_read_timeout(timeout)
 }
 
+/// Apply a write timeout to a connection (bounds every blocking write).
+pub fn set_write_timeout(
+    connection: &Connection,
+    timeout: Option<std::time::Duration>,
+) -> io::Result<()> {
+    connection.set_write_timeout(timeout)
+}
+
 /// Deterministic hex encoding of a random token (no extra dependency).
 pub fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
