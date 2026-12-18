@@ -339,6 +339,53 @@ fn reconnecting_client_repairs_after_server_restart() {
 }
 
 #[test]
+fn paired_client_is_disconnected_after_the_idle_timeout() {
+    // Keepalive traffic (protocol pings) must not keep a client alive
+    // forever: the idle clock tracks real activity, not pings.
+    let secret = PairingSecret::for_test("MOX-IDLE");
+    let mut server = BridgeServer::new(
+        BridgeConfig {
+            port: 0,
+            client_idle_timeout: Duration::from_millis(600),
+            ..BridgeConfig::default()
+        },
+        secret,
+    );
+    server.start().expect("start");
+    let address = server.address().expect("address");
+
+    let mut client = connect(address, Some("chrome-extension://abcdef")).expect("handshake");
+    client
+        .send(Message::text(hello("MOX-IDLE")))
+        .expect("hello");
+    let _hello = read_json(&mut client);
+    let paired = read_json(&mut client);
+    assert!(matches!(paired, Some(ServerToClient::Paired { .. })));
+    let _ = client.send(Message::Ping(Vec::new().into()));
+
+    let closed = wait_for(
+        || {
+            // Keep the socket warm with protocol pings; the server must still
+            // hang up once the idle clock (real activity) expires.
+            match client.read() {
+                Ok(Message::Pong(_)) => {
+                    let _ = client.send(Message::Ping(Vec::new().into()));
+                    None
+                }
+                Ok(_) => None,
+                Err(_) => Some(()),
+            }
+        },
+        Duration::from_secs(5),
+    );
+    assert!(
+        closed.is_some(),
+        "a ping-only client must still be disconnected"
+    );
+    let _ = server.stop();
+}
+
+#[test]
 fn ping_gets_a_pong_after_pairing() {
     let mut server = start_server("MOX-PING");
     let address = server.address().expect("address");

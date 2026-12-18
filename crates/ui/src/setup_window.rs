@@ -359,7 +359,7 @@ impl SetupWindow {
         let copied = self
             .copied_until
             .is_some_and(|deadline| std::time::Instant::now() < deadline);
-        downloading || pairing || speaking || countdown || copied
+        downloading || pairing || speaking || countdown || copied || self.runtime.speech_active()
     }
 
     /// Schedule one repaint after `delay`, at most one timer at a time.
@@ -1866,6 +1866,10 @@ impl Render for SetupWindow {
         }
         self.sync_from_runtime();
         if self.needs_tick() {
+            // A transient capture failure (e.g. SCK reporting no display right
+            // after launch) is retried here instead of pausing forever.
+            self.runtime.retry_capture_if_due();
+            self.sync_from_runtime();
             self.tick(cx);
         }
         let modal = self.modal(cx);

@@ -59,6 +59,10 @@ const WORKER_POLL: Duration = Duration::from_millis(20);
 /// How often the worker checks that the helper is still alive.
 const HELPER_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 
+/// After this many failed capture starts the runtime stops retrying and keeps
+/// the error visible (permission denied will not fix itself).
+const MAX_CAPTURE_RETRIES: u32 = 4;
+
 /// Coarse state of the speech pipeline, rendered by the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SttState {
@@ -363,6 +367,11 @@ impl SpeechWorker {
 
     fn send_control(&self, control: WorkerControl) {
         let _ = self.control.send(control);
+    }
+
+    /// True once the worker thread has exited (helper gone, error, or stop).
+    fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
     }
 }
 
@@ -684,6 +693,10 @@ pub struct Runtime {
     /// Configured input device is not present right now; capture refuses to
     /// silently fall back to another source.
     input_device_unavailable: Option<String>,
+    /// When to retry starting capture after a transient failure.
+    capture_retry_at: Option<Instant>,
+    /// Consecutive capture start failures, for a bounded backoff.
+    capture_failures: u32,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -733,6 +746,8 @@ impl Runtime {
             history: None,
             input_devices: Vec::new(),
             input_device_unavailable: None,
+            capture_retry_at: None,
+            capture_failures: 0,
         }
     }
 
@@ -1275,14 +1290,74 @@ impl Runtime {
             }
             Err(error) => {
                 self.last_error = Some(error.to_string());
-                // Keep the worker: the UI can still report state, and a
-                // resumed session may acquire capture later.
+                // Keep the session Running and the worker alive: the failure
+                // is usually transient (ScreenCaptureKit can report no display
+                // right after launch), so retry with a bounded backoff instead
+                // of pausing forever behind "Waiting for speech".
                 if let Some(session) = self.session.as_mut() {
-                    let _ = session.pause();
+                    let _ = session.mark_running();
                 }
+                self.capture_failures = self.capture_failures.saturating_add(1);
+                // 1s, 2s, 4s, then every 8s: SCK often reports no display right
+                // after launch and succeeds a moment later.
+                let delay = Duration::from_secs(1 << self.capture_failures.min(3));
+                self.capture_retry_at = Some(Instant::now() + delay);
                 Err(RuntimeError::Capture(error.to_string()))
             }
         }
+    }
+
+    /// Whether a capture retry is scheduled (keeps the UI tick alive).
+    pub fn capture_retry_pending(&self) -> bool {
+        self.capture_retry_at.is_some()
+    }
+
+    /// Whether speech recognition is running: keeps the tick alive so a dead
+    /// helper/worker is noticed and the UI state stays honest.
+    pub fn speech_active(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Retry capture after a transient start failure, if the backoff elapsed.
+    /// Called from the UI tick: SCK can report "no display found" right after
+    /// launch, so a single failure must not leave the app sitting at
+    /// "Waiting for speech" forever. Gives up after repeated failures and
+    /// reports the last error instead of retrying silently.
+    pub fn retry_capture_if_due(&mut self) {
+        // Reap a worker whose thread exited (helper died or failed): keeping
+        // the handle would make the next Start a no-op while the UI still
+        // claimed "Listening".
+        if self.worker.as_ref().is_some_and(SpeechWorker::is_finished) {
+            if let Some(worker) = self.worker.take() {
+                worker.stop();
+            }
+            self.stop_capture();
+            self.stt_status.set_speech(false);
+            self.stt_status.set(SttState::Idle);
+            if self.last_error.is_none() {
+                self.last_error = Some("the speech worker stopped".to_owned());
+            }
+        }
+        let Some(at) = self.capture_retry_at else {
+            return;
+        };
+        if Instant::now() < at {
+            return;
+        }
+        self.capture_retry_at = None;
+        if self.active_capture.is_some() || self.worker.is_none() {
+            return;
+        }
+        if self.capture_failures > MAX_CAPTURE_RETRIES {
+            // Stop retrying: keep the honest error visible.
+            return;
+        }
+        if let Ok(()) = self.start_native_capture() {
+            self.capture_failures = 0;
+            self.last_error = None;
+        }
+        // On failure start_native_capture already recorded the error and the
+        // next retry time.
     }
 
     /// Stop audio capture, keeping the bridge and session alive.
@@ -1337,6 +1412,8 @@ impl Runtime {
     /// Stop capture, the speech worker, the bridge, and the session; releases
     /// every resource including the loaded whisper model.
     pub fn stop(&mut self) {
+        self.capture_retry_at = None;
+        self.capture_failures = 0;
         self.stop_capture();
         self.stop_stt();
         if let Some(mut bridge) = self.bridge.take() {

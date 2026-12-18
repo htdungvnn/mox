@@ -68,6 +68,8 @@ pub struct BridgeConfig {
     pub pairing_ttl: Duration,
     pub max_pairing_attempts: u32,
     pub outgoing_capacity: usize,
+    /// How long a client may sit without sending anything before it is closed.
+    pub client_idle_timeout: Duration,
 }
 
 impl Default for BridgeConfig {
@@ -77,6 +79,7 @@ impl Default for BridgeConfig {
             pairing_ttl: crate::security::PAIRING_TTL,
             max_pairing_attempts: MAX_PAIRING_ATTEMPTS,
             outgoing_capacity: OUTGOING_QUEUE_CAPACITY,
+            client_idle_timeout: CLIENT_IDLE_TIMEOUT,
         }
     }
 }
@@ -520,6 +523,8 @@ fn serve_client(
     if peer.is_none() {
         return;
     }
+    // Set once: re-applying it with setsockopt on every poll was pure overhead.
+    let _ = socket.get_mut().set_read_timeout(Some(READ_POLL_INTERVAL));
 
     // Outgoing queue: bounded so a slow client cannot grow memory without limit.
     let (out_tx, out_rx) = mpsc::sync_channel::<String>(config.outgoing_capacity);
@@ -547,26 +552,25 @@ fn serve_client(
             }
         }
 
-        if last_activity.elapsed() > CLIENT_IDLE_TIMEOUT {
+        if last_activity.elapsed() > config.client_idle_timeout {
             break;
         }
 
-        let _ = socket.get_mut().set_read_timeout(Some(READ_POLL_INTERVAL));
         let message = match socket.read() {
             Ok(message) => message,
             Err(WsError::Io(error))
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
             {
-                continue
+                // Nothing arrived: loop to drain the outgoing queue promptly.
+                continue;
             }
             Err(WsError::ConnectionClosed | WsError::AlreadyClosed) => break,
             Err(WsError::Capacity(_)) => break,
             Err(_) => break,
         };
-        last_activity = Instant::now();
-
         match message {
             WsMessage::Text(text) => {
+                last_activity = Instant::now();
                 if text.len() > MAX_CLIENT_MESSAGE_BYTES {
                     reject_and_close(&mut socket, "message too large");
                     break;
@@ -588,7 +592,11 @@ fn serve_client(
                                 }
                                 AuthOutcome::Reject => break,
                             }
-                        } else if let ClientToServer::Ping { nonce } = message {
+                            // A retried pairing attempt keeps the client, but
+                            // only a successful one resets the idle clock.
+                            continue;
+                        }
+                        if let ClientToServer::Ping { nonce } = message {
                             if let Ok(text) = encode_server_message(&ServerToClient::Pong { nonce })
                             {
                                 let _ = out_tx.try_send(text);
@@ -602,6 +610,7 @@ fn serve_client(
                 }
             }
             WsMessage::Ping(payload) => {
+                // Protocol keepalive: answer it, but it is not user activity.
                 let _ = socket.send(WsMessage::Pong(payload));
             }
             WsMessage::Pong(_) => {}
