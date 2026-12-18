@@ -385,7 +385,19 @@ impl SetupWindow {
             self.model.engine,
             EngineStatus::Failed | EngineStatus::Stopping
         );
-        let (dot, tint, on_tint, border, label) = if backend_ready {
+        // The engine can still be Running while the speech worker is gone
+        // (helper crashed): never claim translation is active without STT.
+        let stt_unavailable =
+            self.model.stt == SttState::Failed && self.model.engine == EngineStatus::Running;
+        let (dot, tint, on_tint, border, label) = if stt_unavailable {
+            (
+                tokens::WARNING_AMBER,
+                tokens::WARNING_AMBER_TINT,
+                tokens::ON_WARNING_AMBER_TINT,
+                tokens::WARNING_AMBER,
+                "STT Unavailable",
+            )
+        } else if backend_ready {
             (
                 tokens::ACTIVE_EMERALD,
                 tokens::ACTIVE_EMERALD_TINT,

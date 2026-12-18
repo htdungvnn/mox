@@ -199,6 +199,13 @@ impl SttHelperProcess {
         transport::validate_socket_path(&socket)
             .map_err(|error| HelperError::Spawn(error.to_string()))?;
 
+        // The helper's stderr carries the only witness to a crash (whisper
+        // errors, RTF, panics). A packaged app's stderr goes to /dev/null, so
+        // it is also tee'd into a log next to the socket.
+        let helper_log = instance_dir.join("stt-helper.log");
+        let stderr = std::fs::File::create(&helper_log)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::inherit());
         let mut child = Command::new(&paths.executable)
             .arg("--socket")
             .arg(&socket)
@@ -210,7 +217,7 @@ impl SttHelperProcess {
             .arg(DEFAULT_HEARTBEAT_TIMEOUT.as_millis().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()
             .map_err(|error| {
                 HelperError::Spawn(format!("{}: {error}", paths.executable.display()))
@@ -421,6 +428,11 @@ impl SttHelperProcess {
     /// True when the helper process is still running.
     pub fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Exit status once the helper has exited (`None` while it still runs).
+    pub fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().unwrap_or_default()
     }
 
     fn kill(&mut self) {

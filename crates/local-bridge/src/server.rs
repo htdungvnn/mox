@@ -556,6 +556,23 @@ fn serve_client(
             break;
         }
 
+        // Peek before reading: tungstenite allocates and zeroes its read
+        // buffer on every read call, so polling it on an idle socket burns a
+        // full core. Only read when bytes are actually waiting.
+        match socket.get_ref().peek(&mut [0u8; 1]) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+
         let message = match socket.read() {
             Ok(message) => message,
             Err(WsError::Io(error))

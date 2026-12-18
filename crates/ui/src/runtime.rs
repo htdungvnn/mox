@@ -333,6 +333,8 @@ struct SpeechWorker {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     dropped: Arc<AtomicU64>,
+    /// Shared with the worker context: why the thread exited.
+    exit_reason: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Out-of-band commands from the runtime to the worker thread.
@@ -373,6 +375,15 @@ impl SpeechWorker {
     fn is_finished(&self) -> bool {
         self.handle.as_ref().is_none_or(JoinHandle::is_finished)
     }
+
+    /// Why the worker exited, or a generic reason when it recorded none.
+    fn exit_reason(&self) -> String {
+        self.exit_reason
+            .lock()
+            .ok()
+            .and_then(|reason| reason.clone())
+            .unwrap_or_else(|| "the speech worker stopped".to_owned())
+    }
 }
 
 /// Everything one speech worker needs.
@@ -399,6 +410,9 @@ struct WorkerContext {
     /// Segment ids already counted, so `speech_segments` counts utterances
     /// (a partial and its final share one id) rather than messages.
     seen_segments: std::collections::HashSet<SegmentId>,
+    /// Why the worker exited, for an actionable error instead of a generic
+    /// "the speech worker stopped".
+    exit_reason: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl WorkerContext {
@@ -584,6 +598,7 @@ impl WorkerContext {
             }
             while let Some(event) = self.helper.try_event() {
                 if !self.handle_event(event) {
+                    self.record_exit_reason();
                     self.status.set_speech(false);
                     self.status.set(SttState::Idle);
                     return;
@@ -592,6 +607,7 @@ impl WorkerContext {
             if last_liveness.elapsed() >= HELPER_LIVENESS_INTERVAL {
                 last_liveness = Instant::now();
                 if !self.helper.is_alive() {
+                    self.record_exit_reason();
                     self.fail("the STT helper process exited unexpectedly");
                     break;
                 }
@@ -651,10 +667,38 @@ impl WorkerContext {
 
     fn fail(&mut self, message: &str) {
         eprintln!("[mox-speech] {message}");
+        if let Ok(mut reason) = self.exit_reason.lock() {
+            if reason.is_none() {
+                *reason = Some(message.to_owned());
+            }
+        }
         if let Ok(mut slot) = self.last_subtitle.lock() {
             *slot = None;
         }
         self.status.set(SttState::Failed);
+    }
+
+    /// Record the helper's real exit status (code or signal) when it is gone.
+    fn record_exit_reason(&mut self) {
+        let Ok(mut reason) = self.exit_reason.lock() else {
+            return;
+        };
+        if reason.is_some() {
+            return;
+        }
+        *reason = Some(match self.helper.exit_status() {
+            Some(status) => match status.code() {
+                Some(code) => format!("the STT helper exited with code {code}"),
+                #[cfg(unix)]
+                None => format!(
+                    "the STT helper was killed by signal {}",
+                    std::os::unix::process::ExitStatusExt::signal(&status).unwrap_or_default()
+                ),
+                #[cfg(not(unix))]
+                None => format!("the STT helper exited ({status})"),
+            },
+            None => "the STT helper connection closed".to_owned(),
+        });
     }
 }
 
@@ -1208,6 +1252,7 @@ impl Runtime {
         let (control, control_receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
+        let worker_exit_reason = Arc::new(std::sync::Mutex::new(None));
 
         let context = WorkerContext {
             helper,
@@ -1223,6 +1268,7 @@ impl Runtime {
             origin: self.origin,
             stage_timings: std::collections::HashMap::new(),
             seen_segments: std::collections::HashSet::new(),
+            exit_reason: Arc::clone(&worker_exit_reason),
         };
         let worker_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
@@ -1235,6 +1281,7 @@ impl Runtime {
             stop,
             handle: Some(handle),
             dropped,
+            exit_reason: worker_exit_reason,
         });
         Ok(())
     }
@@ -1329,14 +1376,13 @@ impl Runtime {
         // claimed "Listening".
         if self.worker.as_ref().is_some_and(SpeechWorker::is_finished) {
             if let Some(worker) = self.worker.take() {
+                let reason = worker.exit_reason();
                 worker.stop();
+                self.last_error = Some(reason);
             }
             self.stop_capture();
             self.stt_status.set_speech(false);
             self.stt_status.set(SttState::Idle);
-            if self.last_error.is_none() {
-                self.last_error = Some("the speech worker stopped".to_owned());
-            }
         }
         let Some(at) = self.capture_retry_at else {
             return;

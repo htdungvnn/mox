@@ -85,6 +85,9 @@ pub struct WhisperEngine {
     context: Option<WhisperContext>,
     model_path: Option<PathBuf>,
     params: WhisperParams,
+    /// Reused inference state: creating one allocates ~180 MB of compute
+    /// buffers, so it is kept across windows and dropped with the model.
+    state: Option<WhisperState>,
 }
 
 impl std::fmt::Debug for WhisperEngine {
@@ -108,6 +111,7 @@ impl WhisperEngine {
             context: None,
             model_path: None,
             params: WhisperParams::default(),
+            state: None,
         }
     }
 
@@ -137,6 +141,8 @@ impl WhisperEngine {
 
     /// Release the model and every inference state derived from it.
     pub fn unload_model(&mut self) {
+        // The state holds the context alive, so drop it first.
+        self.state = None;
         // Dropping the context happens only when no state holds it alive;
         // states are created per call and dropped before returning.
         self.context = None;
@@ -151,19 +157,24 @@ impl WhisperEngine {
         self.params = params;
     }
 
-    fn state(&self) -> Result<WhisperState, SttError> {
-        self.context
-            .as_ref()
-            .ok_or(SttError::NoModelLoaded)?
-            .create_state()
-            .map_err(|error| SttError::Inference(error.to_string()))
+    fn state(&mut self) -> Result<&mut WhisperState, SttError> {
+        if self.state.is_none() {
+            let state = self
+                .context
+                .as_ref()
+                .ok_or(SttError::NoModelLoaded)?
+                .create_state()
+                .map_err(|error| SttError::Inference(error.to_string()))?;
+            self.state = Some(state);
+        }
+        self.state.as_mut().ok_or(SttError::NoModelLoaded)
     }
 
     /// Transcribe a complete speech segment.
     ///
     /// `language` overrides the configured hint for this call.
     pub fn transcribe(
-        &self,
+        &mut self,
         audio: &AudioFrame,
         language: Option<Language>,
     ) -> Result<Transcription, SttError> {
@@ -172,7 +183,7 @@ impl WhisperEngine {
 
     /// Transcribe raw 16 kHz mono samples.
     pub fn transcribe_samples(
-        &self,
+        &mut self,
         samples: &[f32],
         language: Option<Language>,
     ) -> Result<Transcription, SttError> {
@@ -184,12 +195,12 @@ impl WhisperEngine {
         }
         // whisper.cpp needs at least a short window; very short inputs are
         // still valid and simply yield no words.
-        let mut state = self.state()?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         let language = language.or_else(|| self.params.language.clone());
         params.set_language(language_code(language.clone()));
         params.set_translate(self.params.translate);
         params.set_n_threads(self.params.thread_count());
+        let state = self.state()?;
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -246,7 +257,7 @@ impl WhisperEngine {
 
     /// Transcribe as a provisional [`SpeechSegment`].
     pub fn transcribe_partial(
-        &self,
+        &mut self,
         segment_id: SegmentId,
         audio: &AudioFrame,
         language: Option<Language>,
@@ -262,7 +273,7 @@ impl WhisperEngine {
 
     /// Transcribe as a finalized [`SpeechSegment`].
     pub fn transcribe_final(
-        &self,
+        &mut self,
         segment_id: SegmentId,
         audio: &AudioFrame,
         language: Option<Language>,
@@ -325,7 +336,7 @@ mod tests {
 
     #[test]
     fn engine_without_model_reports_it() {
-        let engine = WhisperEngine::new();
+        let mut engine = WhisperEngine::new();
         assert!(!engine.is_loaded());
         assert_eq!(
             engine.transcribe_samples(&[0.1; 160], None).unwrap_err(),
