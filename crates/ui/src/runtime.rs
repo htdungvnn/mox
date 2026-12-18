@@ -48,7 +48,7 @@ use mox_platform_macos::{
 };
 use mox_translator::{ServiceConfig, ServiceStats, SubtitleService};
 
-use crate::stt_helper::{HelperEvent, HelperPaths, HelperState, SttHelperProcess};
+use crate::stt_helper::{HelperError, HelperEvent, HelperPaths, HelperState, SttHelperProcess};
 
 /// Capacity of the capture -> speech worker queue, in 16 kHz frames.
 const SPEECH_QUEUE_CAPACITY: usize = 64;
@@ -118,6 +118,9 @@ pub enum PipelineMode {
 pub struct RuntimeMetrics {
     pub audio_frames: u64,
     pub audio_frames_dropped: u64,
+    /// Audio blocks queued but not yet handed to the helper: a growing value
+    /// means inference is not keeping up with live audio.
+    pub audio_backlog: u64,
     pub subtitles_published: u64,
     pub speech_segments: u64,
     pub partials: u64,
@@ -170,6 +173,10 @@ pub enum RuntimeError {
 #[derive(Debug, Default)]
 struct Metrics {
     audio_frames: AtomicU64,
+    /// Blocks the helper refused in time (audio lost after the write bound).
+    audio_dropped: AtomicU64,
+    /// Audio blocks queued but not yet forwarded to the helper.
+    audio_backlog: AtomicU64,
     subtitles: AtomicU64,
     partials: AtomicU64,
     finals: AtomicU64,
@@ -380,6 +387,9 @@ struct WorkerContext {
     origin: Instant,
     /// Timeline per open segment, keyed by segment id.
     stage_timings: std::collections::HashMap<SegmentId, StageTiming>,
+    /// Segment ids already counted, so `speech_segments` counts utterances
+    /// (a partial and its final share one id) rather than messages.
+    seen_segments: std::collections::HashSet<SegmentId>,
 }
 
 impl WorkerContext {
@@ -391,6 +401,9 @@ impl WorkerContext {
         timing.capture = segment.start;
         timing.vad = self.origin.elapsed();
         timing.stt = self.origin.elapsed();
+        if self.seen_segments.insert(segment.segment_id) {
+            self.metrics.segments.fetch_add(1, Ordering::Relaxed);
+        }
         if segment.text.is_empty() {
             self.status.set(SttState::Listening);
             return;
@@ -513,6 +526,10 @@ impl WorkerContext {
         // The helper has already handshaken and loaded its model by the time
         // this thread starts; its state is owned by helper events from here.
         let mut last_liveness = Instant::now();
+        // A Flush requested while audio is still queued must run after it,
+        // otherwise Stop overtakes the audio and the trailing run reopens and
+        // never closes.
+        let mut flush_pending = false;
         while !stop.load(Ordering::SeqCst) {
             // Control messages take priority so Pause/Stop are prompt.
             while let Ok(control) = control.try_recv() {
@@ -524,19 +541,37 @@ impl WorkerContext {
                         let _ = self.helper.resume();
                     }
                     WorkerControl::Flush => {
-                        let _ = self.helper.stop_stream();
+                        flush_pending = true;
                     }
                 }
             }
-            match receiver.recv_timeout(WORKER_POLL) {
+            let drained = match receiver.recv_timeout(WORKER_POLL) {
                 Ok(frame) => {
-                    if let Err(error) = self.helper.send_audio(&frame) {
-                        self.fail(&error.to_string());
-                        break;
+                    self.metrics.audio_backlog.fetch_add(1, Ordering::Relaxed);
+                    let result = self.helper.send_audio(&frame);
+                    self.metrics.audio_backlog.fetch_sub(1, Ordering::Relaxed);
+                    match result {
+                        Ok(()) => {}
+                        Err(HelperError::AudioDropped) => {
+                            // The helper is not keeping up with this block;
+                            // the audio is lost, so it is counted, not retried.
+                            self.metrics.audio_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(error) => {
+                            self.fail(&error.to_string());
+                            break;
+                        }
                     }
+                    false
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => true,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            // Only flush once the queue has drained, so Stop never overtakes
+            // queued audio (which would reopen a run that never closes).
+            if flush_pending && drained {
+                flush_pending = false;
+                let _ = self.helper.stop_stream();
             }
             while let Some(event) = self.helper.try_event() {
                 if !self.handle_event(event) {
@@ -985,7 +1020,9 @@ impl Runtime {
                 + self
                     .worker
                     .as_ref()
-                    .map_or(0, |worker| worker.dropped.load(Ordering::Relaxed)),
+                    .map_or(0, |worker| worker.dropped.load(Ordering::Relaxed))
+                + self.metrics.audio_dropped.load(Ordering::Relaxed),
+            audio_backlog: self.metrics.audio_backlog.load(Ordering::Relaxed),
             subtitles_published: self.metrics.subtitles.load(Ordering::Relaxed),
             speech_segments: self.metrics.segments.load(Ordering::Relaxed),
             partials: self.metrics.partials.load(Ordering::Relaxed),
@@ -1170,6 +1207,7 @@ impl Runtime {
             history: self.history.clone(),
             origin: self.origin,
             stage_timings: std::collections::HashMap::new(),
+            seen_segments: std::collections::HashSet::new(),
         };
         let worker_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
@@ -1346,6 +1384,10 @@ impl Runtime {
             );
             sink.on_frame(frame);
         }
+        // End of the provided audio: flush the open run so speech that stops
+        // without trailing silence still produces its Final, exactly like a
+        // capture stop does.
+        worker.send_control(WorkerControl::Flush);
         Ok(())
     }
 

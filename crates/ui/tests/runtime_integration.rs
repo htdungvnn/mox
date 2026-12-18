@@ -21,6 +21,15 @@ use tungstenite::{client::IntoClientRequest, Message, WebSocket};
 
 type Client = WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
 
+/// Serializes tests that spawn a helper and (in the crash test) kill every
+/// helper owned by this test binary. Without it, the crash test kills other
+/// tests' helpers, which then report `Idle` and fail spuriously.
+static HELPER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn helper_guard() -> std::sync::MutexGuard<'static, ()> {
+    HELPER_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn connect(address: &str) -> Client {
     let url = address.replace("ws://", "");
     let request = format!("ws://{url}/").into_client_request().unwrap();
@@ -385,6 +394,7 @@ fn runtime_reports_missing_stt_model_instead_of_faking_audio() {
 
 #[test]
 fn missing_helper_executable_is_reported_and_mox_stays_up() {
+    let _guard = helper_guard();
     let Some(model) = std::env::var_os("MOX_WHISPER_MODEL").map(std::path::PathBuf::from) else {
         eprintln!("skipping: set MOX_WHISPER_MODEL");
         return;
@@ -405,6 +415,7 @@ fn missing_helper_executable_is_reported_and_mox_stays_up() {
 
 #[test]
 fn helper_process_starts_transcribes_and_stops_cleanly() {
+    let _guard = helper_guard();
     let Some(model) = std::env::var_os("MOX_WHISPER_MODEL").map(std::path::PathBuf::from) else {
         eprintln!("skipping: set MOX_WHISPER_MODEL");
         return;
@@ -418,13 +429,14 @@ fn helper_process_starts_transcribes_and_stops_cleanly() {
     // must still be spawned, handshaken, loaded and released.
     let _ = runtime.start_capture();
     assert!(runtime.stt_running());
-    assert!(wait_for(
+    let reached = wait_for(
         || matches!(
             runtime.stt_state(),
             SttState::Listening | SttState::Speech | SttState::Transcribing
         ),
-        Duration::from_secs(10)
-    ));
+        Duration::from_secs(10),
+    );
+    assert!(reached, "helper never became ready, state={:?}", runtime.stt_state());
     let snapshot = runtime.snapshot();
     assert!(snapshot.stt_model_loaded);
     runtime.stop();
@@ -439,7 +451,9 @@ fn helper_process_starts_transcribes_and_stops_cleanly() {
 
 #[test]
 fn helper_crash_does_not_crash_mox_and_a_restart_is_clean() {
-    let Some(model) = std::env::var_os("MOX_WHISPER_MODEL").map(std::path::PathBuf::from) else {
+    // The kill below targets every helper owned by this test binary, so no
+    // other helper-spawning test may run concurrently.
+    let _guard = helper_guard();    let Some(model) = std::env::var_os("MOX_WHISPER_MODEL").map(std::path::PathBuf::from) else {
         eprintln!("skipping: set MOX_WHISPER_MODEL");
         return;
     };
