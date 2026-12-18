@@ -79,11 +79,31 @@ try {
 
   // Point the extension at the bridge and pair.
   const popup = await context.newPage();
+  popup.on("console", (msg) => console.log(`[popup] ${msg.text()}`));
+  popup.on("pageerror", (error) => console.log(`[popup error] ${error.message}`));
   await popup.goto(`chrome-extension://${extensionId}/popup.html`);
   await popup.fill("#bridge-url", bridgeUrl);
   await popup.fill("#pairing-code", pairingCode);
   await popup.click("#connect");
+  // Only an authenticated session may show Connected (not a bare WS handshake).
+  await popup
+    .locator("#status", { hasText: "Connected to Mox Desktop" })
+    .waitFor({ timeout: 10_000 });
   console.log("popup status:", await popup.textContent("#status"));
+
+  // Closing and reopening the popup must recover the same state from the worker.
+  await popup.close();
+  const reopened = await context.newPage();
+  await reopened.goto(`chrome-extension://${extensionId}/popup.html`);
+  await reopened
+    .locator("#status", { hasText: "Connected to Mox Desktop" })
+    .waitFor({ timeout: 10_000 });
+  // The pairing input is hidden once authenticated.
+  if (await reopened.locator("#pairing-field").isVisible()) {
+    throw new Error("pairing input must be hidden after authentication");
+  }
+  console.log("popup restored after reopen");
+  await reopened.close();
   // The page is the active subtitle tab.
   await page.bringToFront();
 

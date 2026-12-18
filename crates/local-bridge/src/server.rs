@@ -99,6 +99,8 @@ impl BridgeConfig {
 pub enum BridgeError {
     /// The port is already in use or could not be bound.
     Bind(String),
+    /// A new pairing secret could not be generated.
+    Pairing(String),
     /// The server has already been started or stopped.
     InvalidState(&'static str),
 }
@@ -107,6 +109,7 @@ impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BridgeError::Bind(message) => write!(f, "cannot bind loopback bridge: {message}"),
+            BridgeError::Pairing(message) => write!(f, "cannot generate pairing code: {message}"),
             BridgeError::InvalidState(state) => write!(f, "bridge is in an invalid state: {state}"),
         }
     }
@@ -130,6 +133,8 @@ pub struct BridgeStatus {
 struct Shared {
     browser: Mutex<BrowserConnectionStatus>,
     paired_clients: AtomicU64,
+    /// Sockets that are open but not yet authenticated.
+    pending_clients: AtomicU64,
     total_connections: AtomicU64,
     rejected_connections: AtomicU64,
     dropped_events: AtomicU64,
@@ -149,6 +154,18 @@ impl Shared {
         *lock(&self.browser) = status;
     }
 
+    /// A connection was accepted and its WebSocket handshake completed.
+    fn pending(&self, delta: i64) {
+        if delta >= 0 {
+            self.pending_clients
+                .fetch_add(delta as u64, Ordering::SeqCst);
+        } else {
+            self.pending_clients
+                .fetch_sub((-delta) as u64, Ordering::SeqCst);
+        }
+        self.refresh_browser();
+    }
+
     fn paired(&self, delta: i64) {
         if delta >= 0 {
             self.paired_clients
@@ -157,19 +174,33 @@ impl Shared {
             self.paired_clients
                 .fetch_sub((-delta) as u64, Ordering::SeqCst);
         }
+        self.refresh_browser();
+    }
+
+    /// Derive the browser status from live counters.
+    ///
+    /// `Connected` means an authenticated client exists; an open socket that
+    /// has not paired is only `Pairing`.
+    fn refresh_browser(&self) {
         let paired = self.paired_clients.load(Ordering::SeqCst);
-        self.set_browser(if paired > 0 {
+        let pending = self.pending_clients.load(Ordering::SeqCst);
+        let status = if paired > 0 {
             BrowserConnectionStatus::Connected
+        } else if pending > 0 {
+            BrowserConnectionStatus::Pairing
         } else {
             BrowserConnectionStatus::Disconnected
-        });
+        };
+        self.set_browser(status);
     }
 }
 
 /// The running bridge server managed by the application runtime.
 pub struct BridgeServer {
     config: BridgeConfig,
-    secret: PairingSecret,
+    /// Shared with every client thread so regenerating the code takes effect
+    /// immediately for connections that are already open.
+    secret: Arc<Mutex<PairingSecret>>,
     shared: Arc<Shared>,
     shutdown: Arc<AtomicBool>,
     /// Subtitle fan-out sender; cloned per connection.
@@ -195,7 +226,7 @@ impl BridgeServer {
         let (subscribers, subscriber_rx) = mpsc::channel();
         Self {
             config,
-            secret,
+            secret: Arc::new(Mutex::new(secret)),
             shared: Arc::new(Shared::default()),
             shutdown: Arc::new(AtomicBool::new(false)),
             subscribers,
@@ -207,12 +238,23 @@ impl BridgeServer {
     }
 
     /// Pairing code currently displayed in the GPUI window.
-    pub fn pairing_code(&self) -> &str {
-        self.secret.code()
+    pub fn pairing_code(&self) -> String {
+        lock(&self.secret).code().to_owned()
     }
 
+    /// Code plus the seconds left before it expires.
     pub fn pairing_info(&self) -> crate::protocol::PairingInfo {
-        self.secret.info()
+        lock(&self.secret).info()
+    }
+
+    /// Replace the pairing code with a fresh one, invalidating the old code.
+    ///
+    /// Already authenticated clients keep their session; only new pairings
+    /// are affected.
+    pub fn regenerate_pairing(&self) -> Result<String, BridgeError> {
+        let mut secret = lock(&self.secret);
+        secret.regenerate().map_err(BridgeError::Pairing)?;
+        Ok(secret.code().to_owned())
     }
 
     pub fn address(&self) -> Option<SocketAddr> {
@@ -296,7 +338,7 @@ impl BridgeServer {
         let acceptor_shared = Arc::clone(&self.shared);
         let acceptor_connections = Arc::clone(&self.connections);
         let config = self.config.clone();
-        let secret = self.secret.clone();
+        let secret = Arc::clone(&self.secret);
         let outboxes_for_acceptor = Arc::clone(&outboxes);
         self.acceptor = Some(
             thread::Builder::new()
@@ -312,7 +354,7 @@ impl BridgeServer {
                                     .fetch_add(1, Ordering::SeqCst);
                                 let shared = Arc::clone(&acceptor_shared);
                                 let shutdown = Arc::clone(&acceptor_shutdown);
-                                let secret = secret.clone();
+                                let secret = Arc::clone(&secret);
                                 let config = config.clone();
                                 let outboxes = Arc::clone(&outboxes_for_acceptor);
                                 let connections = Arc::clone(&acceptor_connections);
@@ -461,7 +503,7 @@ fn serve_client(
     id: u64,
     shared: &Shared,
     shutdown: &AtomicBool,
-    secret: &PairingSecret,
+    secret: &Mutex<PairingSecret>,
     config: &BridgeConfig,
     outboxes: &Mutex<HashMap<u64, mpsc::SyncSender<String>>>,
 ) {
@@ -482,6 +524,7 @@ fn serve_client(
     // Outgoing queue: bounded so a slow client cannot grow memory without limit.
     let (out_tx, out_rx) = mpsc::sync_channel::<String>(config.outgoing_capacity);
     lock(outboxes).insert(id, out_tx.clone());
+    shared.pending(1);
 
     let mut paired = false;
     let mut pairing_attempts = PairingAttempt::new(config.max_pairing_attempts);
@@ -490,7 +533,7 @@ fn serve_client(
     // Greet with the pairing info the popup needs.
     let hello = ServerToClient::Hello(ServerHello {
         protocol_version: mox_core::PROTOCOL_VERSION,
-        pairing: Some(secret.info()),
+        pairing: Some(lock(secret).info()),
     });
     if let Ok(text) = encode_server_message(&hello) {
         let _ = out_tx.try_send(text);
@@ -535,10 +578,9 @@ fn serve_client(
                             match authenticate(
                                 &mut socket,
                                 message,
-                                secret,
+                                &lock(secret),
                                 &mut pairing_attempts,
                                 &out_tx,
-                                shared,
                             ) {
                                 AuthOutcome::Paired => {
                                     paired = true;
@@ -579,6 +621,7 @@ fn serve_client(
     if paired {
         shared.paired(-1);
     }
+    shared.pending(-1);
     let _ = socket.close(Some(CloseFrame {
         code: CloseCode::Normal,
         reason: "closed".into(),
@@ -596,7 +639,6 @@ fn authenticate(
     secret: &PairingSecret,
     attempts: &mut PairingAttempt,
     out_tx: &mpsc::SyncSender<String>,
-    shared: &Shared,
 ) -> AuthOutcome {
     let (version, presented) = match message {
         ClientToServer::Hello(ClientHello {
@@ -632,7 +674,7 @@ fn authenticate(
         if let Ok(text) = encode_server_message(&session) {
             let _ = out_tx.try_send(text);
         }
-        shared.set_browser(BrowserConnectionStatus::Connected);
+        // `shared.paired(1)` in the caller flips the status to Connected.
         AuthOutcome::Paired
     } else {
         let more = attempts.record();

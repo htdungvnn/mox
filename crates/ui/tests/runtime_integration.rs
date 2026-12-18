@@ -319,6 +319,30 @@ fn input_device_selection_persists_and_missing_devices_are_reported() {
 }
 
 #[test]
+fn pairing_info_is_live_and_regeneration_replaces_the_code() {
+    let mut runtime = Runtime::new().with_bridge_port(0);
+    assert!(runtime.pairing_info().is_none());
+    assert!(runtime.regenerate_pairing_code().is_err());
+
+    runtime.start().expect("start");
+    let before = runtime.pairing_info().expect("pairing info");
+    assert!(before.code.starts_with("MOX-"));
+    assert!(before.expires_in_secs > 0, "the code has a real lifetime");
+    assert!(runtime.bridge_status().expect("bridge").address.is_some());
+
+    let regenerated = runtime.regenerate_pairing_code().expect("regenerate");
+    assert_ne!(regenerated, before.code);
+    assert_eq!(
+        runtime.pairing_code().as_deref(),
+        Some(regenerated.as_str())
+    );
+    let after = runtime.pairing_info().expect("pairing info");
+    assert!(after.expires_in_secs > 0);
+    runtime.stop();
+    assert!(runtime.pairing_info().is_none());
+}
+
+#[test]
 fn sessions_can_be_started_and_stopped_repeatedly() {
     let mut runtime = Runtime::new().with_bridge_port(0);
     let mut ids = Vec::new();

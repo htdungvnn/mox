@@ -1,6 +1,9 @@
 //! The GPUI Setup & Control window root view.
 
-use gpui::{div, prelude::*, px, Context, Div, FontWeight, IntoElement, Render, Stateful, Window};
+use gpui::{
+    div, prelude::*, px, Context, Div, FontWeight, InteractiveElement, IntoElement, Render,
+    Stateful, Window,
+};
 use mox_core::{
     models::ModelRole,
     session::{BrowserConnectionStatus, EngineStatus},
@@ -117,6 +120,19 @@ pub struct SetupWindow {
     first_run_done: bool,
     /// True while a repaint timer is scheduled (downloads, pairing, speech).
     ticking: bool,
+    /// Seconds left before the pairing code expires, from the bridge.
+    pairing_expires_in: Option<u64>,
+    /// Which connection value most recently showed "Copied!" feedback.
+    copied: Option<CopiedValue>,
+    /// Deadline for clearing the "Copied!" feedback.
+    copied_until: Option<std::time::Instant>,
+}
+
+/// Connection values that can be copied to the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopiedValue {
+    Address,
+    PairingCode,
 }
 
 impl SetupWindow {
@@ -132,6 +148,9 @@ impl SetupWindow {
             input_devices: Vec::new(),
             first_run_done: false,
             ticking: false,
+            pairing_expires_in: None,
+            copied: None,
+            copied_until: None,
         }
     }
 
@@ -192,6 +211,33 @@ impl SetupWindow {
         }
     }
 
+    /// True when the pairing code is present and has not expired.
+    fn pairing_valid(&self) -> bool {
+        self.model.pairing_code.is_some() && self.pairing_expires_in.is_none_or(|secs| secs > 0)
+    }
+
+    /// Copy `value` to the clipboard and show "Copied!" briefly.
+    fn copy_value(&mut self, which: CopiedValue, value: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(value));
+        self.copied = Some(which);
+        self.copied_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+        cx.notify();
+    }
+
+    /// Replace the pairing code with a fresh one from the bridge.
+    fn regenerate_pairing(&mut self, cx: &mut Context<Self>) {
+        match self.runtime.regenerate_pairing_code() {
+            Ok(code) => {
+                self.model.pairing_code = Some(code);
+                self.model.error = None;
+            }
+            Err(error) => self.model.error = Some(error.to_string()),
+        }
+        self.sync_from_runtime();
+        cx.notify();
+    }
+
     /// Sync presentation state from the runtime's current snapshot.
     fn sync_from_runtime(&mut self) {
         let snapshot = self.runtime.snapshot();
@@ -202,6 +248,9 @@ impl SetupWindow {
         self.model.audio_level = snapshot.audio_level;
         self.model.pairing_code = snapshot.pairing_code;
         self.model.bridge_address = snapshot.bridge_address;
+        // Pairing lifetime comes straight from the bridge, so the countdown
+        // and the server's own expiry check can never disagree.
+        self.pairing_expires_in = self.runtime.pairing_info().map(|info| info.expires_in_secs);
         self.model.audio_source = snapshot.capture_source;
         // Keep an error raised by a UI action visible until the next start.
         if snapshot.last_error.is_some() {
@@ -304,7 +353,13 @@ impl SetupWindow {
             BrowserConnectionStatus::Pairing | BrowserConnectionStatus::Reconnecting
         );
         let speaking = matches!(self.model.stt, SttState::Speech | SttState::Transcribing);
-        downloading || pairing || speaking
+        // Keep repainting while a pairing countdown or "Copied!" feedback is
+        // visible so both stay accurate without user input.
+        let countdown = self.pairing_expires_in.is_some_and(|secs| secs > 0);
+        let copied = self
+            .copied_until
+            .is_some_and(|deadline| std::time::Instant::now() < deadline);
+        downloading || pairing || speaking || countdown || copied
     }
 
     /// Schedule one repaint after `delay`, at most one timer at a time.
@@ -898,6 +953,140 @@ impl SetupWindow {
                         cx,
                         InstantOrFinal::Final,
                     ))),
+            )
+    }
+
+    /// Connection details the user copies into the Chrome extension.
+    ///
+    /// Every value is read from the running bridge; nothing is invented.
+    fn connection_card(&self, cx: &mut Context<Self>) -> Div {
+        let bridge = self.runtime.bridge_status();
+        let running = bridge.as_ref().is_some_and(|status| status.listening);
+        let (service_tint, service_on, service_label) = if running {
+            (
+                tokens::ACTIVE_EMERALD_TINT,
+                tokens::ON_ACTIVE_EMERALD_TINT,
+                "Listening",
+            )
+        } else if self.model.engine == EngineStatus::Failed {
+            (tokens::ERROR_RED_TINT, tokens::ON_ERROR_RED_TINT, "Error")
+        } else {
+            (tokens::BG, tokens::TEXT_MUTED, "Stopped")
+        };
+
+        let address = self.model.bridge_address.clone();
+        let address_available = running && !address.is_empty();
+        let pairing = self.model.pairing_code.clone();
+        let expires = self.pairing_expires_in;
+        let pairing_available = self.pairing_valid();
+
+        let expiration: (String, u32) = match (pairing.as_ref(), expires) {
+            (Some(_), Some(0)) => ("Expired · regenerate".to_owned(), tokens::ERROR_RED),
+            (Some(_), Some(secs)) => (
+                format!("Expires in {:02}:{:02}", secs / 60, secs % 60),
+                tokens::TEXT_MUTED,
+            ),
+            (Some(_), None) => ("No expiry reported".to_owned(), tokens::TEXT_MUTED),
+            (None, _) => (
+                "Start Translation to begin pairing".to_owned(),
+                tokens::TEXT_MUTED,
+            ),
+        };
+
+        // One label + value + Copy row; Copy is disabled when unavailable.
+        let row = |id: &'static str,
+                   label: &'static str,
+                   value: Option<String>,
+                   enabled: bool,
+                   which: CopiedValue,
+                   cx: &mut Context<Self>| {
+            let copied = self.copied == Some(which)
+                && self
+                    .copied_until
+                    .is_some_and(|deadline| std::time::Instant::now() < deadline);
+            let display = value.clone().unwrap_or_else(|| "Unavailable".to_owned());
+            let copy = footer_action(
+                format!("connection-copy-{id}"),
+                if copied { "Copied!" } else { "Copy" },
+            );
+            let copy = if enabled {
+                let to_copy = value.unwrap_or_default();
+                copy.on_click(cx.listener(move |this, _, _, cx| {
+                    this.copy_value(which, to_copy.clone(), cx);
+                }))
+            } else {
+                copy.text_color(surface(tokens::BORDER))
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_sm()
+                .bg(surface(tokens::BG))
+                .border_1()
+                .border_color(surface(tokens::BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(section_label(label))
+                        .child(mono(
+                            display,
+                            if enabled {
+                                tokens::TEXT_PRIMARY
+                            } else {
+                                tokens::TEXT_MUTED
+                            },
+                        )),
+                )
+                .child(copy)
+        };
+
+        card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(surface(tokens::BORDER))
+                    .pb_2()
+                    .child(section_label("Browser Extension Connection"))
+                    .child(tag(service_label, service_tint, service_on)),
+            )
+            .child(row(
+                "address",
+                "Bridge Address",
+                Some(address),
+                address_available,
+                CopiedValue::Address,
+                cx,
+            ))
+            .child(row(
+                "pairing",
+                "Pairing Code",
+                pairing,
+                pairing_available,
+                CopiedValue::PairingCode,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(mono(expiration.0.clone(), expiration.1))
+                    .child(
+                        secondary_button("connection-regenerate", "Regenerate Pairing Code")
+                            .on_click(cx.listener(|this, _, _, cx| this.regenerate_pairing(cx))),
+                    ),
             )
     }
 
@@ -1709,15 +1898,19 @@ impl Render for SetupWindow {
             .child(self.header(cx))
             .child(
                 div()
+                    .id("mox-main-content")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .gap_3()
                     .p_4()
-                    .overflow_hidden()
+                    // The cards can exceed the window height; scroll instead
+                    // of clipping controls the user needs.
+                    .overflow_y_scroll()
                     .child(self.audio_card(cx))
                     .child(self.models_card(cx))
                     .child(self.translation_card(cx))
+                    .child(self.connection_card(cx))
                     .child(self.action_area(cx)),
             )
             .child(self.footer(cx))

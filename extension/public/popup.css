@@ -7,6 +7,8 @@
   --blue: #3b82f6;
   --on-blue: #001a42;
   --emerald: #10b981;
+  --amber: #f59e0b;
+  --red: #ef4444;
   color-scheme: dark;
 }
 
@@ -17,6 +19,12 @@ body {
   color: var(--text);
   font-family: Inter, system-ui, sans-serif;
   font-size: 13px;
+}
+
+/* Class rules like `.field { display: flex }` otherwise beat the UA's
+   `[hidden] { display: none }`. */
+[hidden] {
+  display: none !important;
 }
 
 .popup {
@@ -88,4 +96,52 @@ button.primary:hover {
   font-family: "JetBrains Mono", ui-monospace, monospace;
   font-size: 11px;
   color: var(--muted);
+}
+
+.status-connected {
+  color: var(--emerald);
+}
+
+.status-pending {
+  color: var(--amber);
+}
+
+.status-error {
+  color: var(--red);
+}
+
+.status-idle {
+  color: var(--muted);
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.address {
+  margin: 0;
+  color: var(--muted);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 10px;
+  word-break: break-all;
+}
+
+button.secondary {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+button.secondary:hover {
+  border-color: var(--blue);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }

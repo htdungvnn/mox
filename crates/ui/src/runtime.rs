@@ -747,9 +747,24 @@ impl Runtime {
     }
 
     pub fn pairing_code(&self) -> Option<String> {
-        self.bridge
-            .as_ref()
-            .map(|bridge| bridge.pairing_code().to_owned())
+        self.bridge.as_ref().map(BridgeServer::pairing_code)
+    }
+
+    /// Pairing code and remaining lifetime, while the bridge is running.
+    pub fn pairing_info(&self) -> Option<mox_local_bridge::PairingInfo> {
+        self.bridge.as_ref().map(BridgeServer::pairing_info)
+    }
+
+    /// Replace the pairing code with a freshly generated one. Returns the
+    /// new code; the previous code stops being accepted immediately.
+    pub fn regenerate_pairing_code(&mut self) -> Result<String, RuntimeError> {
+        let bridge = self
+            .bridge
+            .as_mut()
+            .ok_or_else(|| RuntimeError::Bridge("bridge is not running".to_owned()))?;
+        bridge
+            .regenerate_pairing()
+            .map_err(|error| RuntimeError::Bridge(error.to_string()))
     }
 
     pub fn bridge_address(&self) -> &str {

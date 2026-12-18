@@ -173,6 +173,32 @@ fn expired_pairing_code_is_rejected() {
 }
 
 #[test]
+fn regenerating_invalidates_the_previous_pairing_code() {
+    let mut server = start_server("MOX-OLD1");
+    let address = server.address().expect("address");
+    assert_eq!(server.pairing_code(), "MOX-OLD1");
+
+    let fresh = server.regenerate_pairing().expect("regenerate");
+    assert_ne!(fresh, "MOX-OLD1");
+    assert_eq!(server.pairing_code(), fresh);
+
+    // The old code no longer pairs.
+    let mut stale = connect(address, Some("chrome-extension://abcdef")).expect("handshake");
+    stale.send(Message::text(hello("MOX-OLD1"))).expect("hello");
+    let _hello = read_json(&mut stale).expect("server hello");
+    let rejected = read_json(&mut stale).expect("rejection");
+    assert!(matches!(rejected, ServerToClient::PairingRejected { .. }));
+
+    // The regenerated code does.
+    let mut client = connect(address, Some("chrome-extension://abcdef")).expect("handshake");
+    client.send(Message::text(hello(&fresh))).expect("hello");
+    let _hello = read_json(&mut client).expect("server hello");
+    let paired = read_json(&mut client).expect("paired");
+    assert!(matches!(paired, ServerToClient::Paired { .. }));
+    let _ = server.stop();
+}
+
+#[test]
 fn unsupported_protocol_version_is_rejected() {
     let mut server = start_server("MOX-VER1");
     let address = server.address().expect("address");
@@ -226,6 +252,36 @@ fn unauthenticated_client_cannot_receive_or_inject_subtitles() {
         !matches!(received, Some(ServerToClient::Subtitle(_))),
         "unauthenticated clients must not receive subtitles"
     );
+    let _ = server.stop();
+}
+
+#[test]
+fn open_but_unpaired_socket_reports_pairing_not_connected() {
+    let mut server = start_server("MOX-PAIR");
+    let address = server.address().expect("address");
+
+    let _client = connect(address, Some("chrome-extension://abcdef")).expect("handshake");
+    let status = wait_for(
+        || {
+            let status = server.status();
+            (status.browser == mox_core::BrowserConnectionStatus::Pairing).then_some(status)
+        },
+        Duration::from_secs(2),
+    )
+    .expect("open unauthenticated socket is reported as pairing");
+    assert_eq!(status.paired_clients, 0);
+
+    drop(_client);
+    let status = wait_for(
+        || {
+            let status = server.status();
+            (status.browser == mox_core::BrowserConnectionStatus::Disconnected).then_some(status)
+        },
+        Duration::from_secs(2),
+    )
+    .expect("closing the unpaired socket returns to disconnected");
+    assert_eq!(status.paired_clients, 0);
+
     let _ = server.stop();
 }
 

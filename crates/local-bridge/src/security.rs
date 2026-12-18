@@ -56,6 +56,15 @@ impl PairingSecret {
         })
     }
 
+    /// Replace the code with a fresh random one and restart its lifetime.
+    ///
+    /// The old code stops matching immediately because every consumer holds
+    /// this same secret behind a shared lock.
+    pub fn regenerate(&mut self) -> Result<(), String> {
+        *self = Self::generate_with_ttl(self.ttl)?;
+        Ok(())
+    }
+
     /// Construct a secret with a fixed code (tests, deterministic fixtures).
     pub fn for_test(code: impl Into<String>) -> Self {
         Self {

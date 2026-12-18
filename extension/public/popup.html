@@ -13,7 +13,9 @@
         <h1>mox Subtitle Overlay</h1>
       </header>
 
-      <label class="field">
+      <p id="status" class="status status-error" role="status">Not connected</p>
+
+      <label class="field" id="pairing-field">
         <span>Bridge address</span>
         <input id="bridge-url" type="text" placeholder="ws://127.0.0.1:9420" spellcheck="false" />
       </label>
@@ -21,11 +23,15 @@
       <label class="field">
         <span>Pairing code</span>
         <input id="pairing-code" type="text" placeholder="MOX-XXXX" spellcheck="false" />
+        <span id="code-hint" class="hint"></span>
       </label>
 
       <button id="connect" type="button" class="primary">Connect</button>
-      <p id="status" class="status" role="status">Not connected</p>
+      <button id="retry" type="button" class="secondary" hidden>Retry</button>
+      <button id="disconnect" type="button" class="secondary" hidden>Disconnect</button>
+
+      <p id="address-line" class="address">ws://127.0.0.1:9420</p>
     </main>
-    <script src="popup.js"></script>
+    <script type="module" src="popup.js"></script>
   </body>
 </html>
