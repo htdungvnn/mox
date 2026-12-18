@@ -1,0 +1,102 @@
+name: "🐛 Bug Report"
+description: Report a reproducible bug in Mox.
+title: "[Bug]: "
+labels: ["bug"]
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve Mox!
+
+        Please provide enough information to reproduce
+        the issue.
+
+        Do not include passwords, pairing codes,
+        private audio recordings, or sensitive logs.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Desktop Application (GPUI)
+        - Audio Capture
+        - Speech Recognition (Whisper)
+        - AI Translation (Qwen)
+        - STT Helper / IPC
+        - Browser Extension
+        - Local WebSocket Bridge
+        - Installation / Packaging
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug Description
+      description: Describe the problem.
+      placeholder: What went wrong?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Launch Mox
+        2. Select System Audio
+        3. Start Translation
+        4. Open a video
+        5. Observe the issue
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Mox Version
+      placeholder: v0.1.0-beta or commit SHA
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating System
+      placeholder: macOS version and Apple Silicon model
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs
+      description: Remove sensitive information before sharing.
+      render: shell
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues.
+          required: true
+        - label: I removed sensitive information.
+          required: true

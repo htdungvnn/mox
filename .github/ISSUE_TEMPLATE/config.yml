@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+
+contact_links:
+  - name: "💬 Questions & Discussions"
+    url: https://github.com/htdungvnn/mox/discussions
+    about: Ask questions and discuss ideas.
+
+  - name: "🔐 Security Vulnerability"
+    url: https://github.com/htdungvnn/mox/security/advisories/new
+    about: Privately report security vulnerabilities.
+
+  - name: "📚 Documentation"
+    url: https://github.com/htdungvnn/mox
+    about: Read the README and project documentation.
