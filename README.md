@@ -15,6 +15,7 @@
 
 <p align="center">
   <a href="https://htdungvnn.github.io/mox/">Website</a> ·
+  <a href="https://github.com/htdungvnn/mox/wiki">Wiki</a> ·
   <a href="docs/SPEC.md">Documentation</a> ·
   <a href="https://github.com/htdungvnn/mox/issues">Issues</a> ·
   <a href="https://github.com/htdungvnn/mox/discussions">Discussions</a>
