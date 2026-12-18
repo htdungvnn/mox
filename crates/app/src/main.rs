@@ -41,7 +41,7 @@ impl Runtime {
             models_root = %self.models.root().display(),
             installed_models = self.models.installed().count(),
             capture_api = %format!("{}/{}", system.name(), microphone.name()),
-            stt_backend = mox_stt::LocalSttEngine::new().backend().name(),
+            stt_backend = mox_ui::HELPER_BACKEND_NAME,
             bridge_port = mox_local_bridge::DEFAULT_PORT,
             queue_capacity = self.coordinator.capacity(),
             final_context_capacity = self.final_context.len(),

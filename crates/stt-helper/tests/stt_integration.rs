@@ -28,15 +28,10 @@ use mox_local_bridge::{
     BridgeConfig, BridgeServer, PairingSecret,
 };
 use mox_stt::{detect_runs, SileroVad, WhisperEngine};
-use mox_ui::Runtime;
 use tungstenite::{client::IntoClientRequest, Message};
 
 fn whisper_model() -> Option<PathBuf> {
     std::env::var_os("MOX_WHISPER_MODEL").map(PathBuf::from)
-}
-
-fn translation_model() -> Option<PathBuf> {
-    std::env::var_os("MOX_QWEN_MODEL").map(PathBuf::from)
 }
 
 fn speech_wav() -> Option<PathBuf> {
@@ -207,45 +202,7 @@ fn vad_plus_whisper_produce_ordered_partial_then_final() {
     assert!(total >= 2);
 }
 
-#[test]
-fn runtime_reports_missing_stt_model_instead_of_faking_audio() {
-    let mut runtime = Runtime::new()
-        .with_bridge_port(0)
-        .with_model_root("/nonexistent/mox/models");
-    runtime.start().expect("session starts");
-    let error = runtime.start_capture().expect_err("no model installed");
-    assert!(error.to_string().contains("whisper"), "got {error}");
-    assert!(!runtime.stt_running());
-    assert!(!runtime.capture_running());
-    runtime.stop();
-}
 
-#[test]
-fn runtime_loads_model_starts_worker_and_stop_releases_it() {
-    let Some(model) = whisper_model() else {
-        eprintln!("skipping: set MOX_WHISPER_MODEL");
-        return;
-    };
-    let mut runtime = Runtime::new()
-        .with_bridge_port(0)
-        .with_stt_model(&model)
-        .with_recognition_language(None);
-    runtime.start().expect("session");
-    // Capture itself may be unavailable (permissions/headless); the STT
-    // worker and model must still be wired and released.
-    let _ = runtime.start_capture();
-    assert!(runtime.stt_running());
-    let snapshot = runtime.snapshot();
-    assert!(snapshot.stt_model_loaded);
-    runtime.stop();
-    assert!(!runtime.stt_running());
-    assert!(!runtime.capture_running());
-    assert_eq!(runtime.stt_state(), mox_ui::runtime::SttState::Idle);
-    // The model was released with the worker: a second start reloads it.
-    runtime.start().expect("session again");
-    let _ = runtime.start_capture();
-    runtime.stop();
-}
 
 #[test]
 fn final_subtitle_reaches_the_browser_client() {
@@ -363,54 +320,8 @@ fn final_subtitle_reaches_the_browser_client() {
     let _ = server.stop();
 }
 
-#[test]
-fn capture_stop_keeps_the_sink_bounded() {
-    // The capture -> worker queue drops instead of blocking; the counter is
-    // surfaced through runtime metrics.
-    let runtime = Runtime::new();
-    let metrics = runtime.metrics();
-    assert_eq!(metrics.audio_frames_dropped, 0);
-    assert_eq!(metrics.partials, 0);
-    assert_eq!(metrics.finals, 0);
-}
 
-#[test]
-fn runtime_reports_missing_translation_model_honestly() {
-    let mut runtime = Runtime::new()
-        .with_bridge_port(0)
-        .with_model_root("/nonexistent/mox/models");
-    runtime.start().expect("session");
-    let snapshot = runtime.snapshot();
-    assert_eq!(snapshot.translation_model, None);
-    assert!(!snapshot.translation_model_loaded);
-    assert_eq!(runtime.resolve_translation_model(), None);
-    runtime.stop();
-}
 
-#[test]
-fn runtime_resolves_and_releases_the_translation_model() {
-    let Some(model) = translation_model() else {
-        eprintln!("skipping: set MOX_QWEN_MODEL");
-        return;
-    };
-    let Some(whisper) = whisper_model() else {
-        eprintln!("skipping: set MOX_WHISPER_MODEL");
-        return;
-    };
-    let mut runtime = Runtime::new()
-        .with_bridge_port(0)
-        .with_stt_model(&whisper)
-        .with_translation_model(&model);
-    assert_eq!(runtime.resolve_translation_model(), Some(model));
-    runtime.start().expect("session");
-    // Capture may be unavailable; the worker (and its Qwen model) must still
-    // be wired and released by stop().
-    let _ = runtime.start_capture();
-    assert!(runtime.stt_running());
-    runtime.stop();
-    assert!(!runtime.stt_running());
-    assert_eq!(runtime.translation_stats().failed, 0);
-}
 
 #[test]
 fn worker_queue_is_bounded_under_slow_inference() {

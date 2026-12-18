@@ -2985,7 +2985,6 @@ dependencies = [
  "mox-local-bridge",
  "mox-models",
  "mox-platform-macos",
- "mox-stt",
  "mox-translator",
  "mox-ui",
  "tracing",
@@ -3050,6 +3049,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "mox-stt-helper"
+version = "0.1.0"
+dependencies = [
+ "mox-core",
+ "mox-local-bridge",
+ "mox-stt",
+ "mox-stt-ipc",
+ "serde_json",
+ "thiserror",
+ "tungstenite",
+]
+
+[[package]]
+name = "mox-stt-ipc"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "mox-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "mox-translator"
 version = "0.1.0"
 dependencies = [
@@ -3068,7 +3091,7 @@ dependencies = [
  "mox-local-bridge",
  "mox-models",
  "mox-platform-macos",
- "mox-stt",
+ "mox-stt-ipc",
  "mox-translator",
  "serde_json",
  "thiserror",

@@ -33,40 +33,48 @@ use mox_core::{
     history::FinalTranscriptEntry,
     ids::{Revision, SegmentId, SessionId},
     metrics::PipelineLatency,
-    pipeline::{SpeechStream, SpeechUpdate, StreamConfig, SubtitleAssembler},
+    pipeline::SubtitleAssembler,
     session::{BrowserConnectionStatus, EngineStatus, TranslationSession},
     settings::SettingsStore,
-    speech::SpeechSegmentKind,
+    speech::{SpeechSegment, SpeechSegmentKind},
     translation::TranslationPurpose,
     AudioFrame, AudioFrameSink, AudioSource, HistoryStore, Language, SampleRate, SttError,
-    SubtitleEvent, SubtitleTiming, VadFrame,
+    SubtitleEvent, SubtitleTiming,
 };
 use mox_local_bridge::{BridgeConfig, BridgePublisher, BridgeServer, BridgeStatus, PairingSecret};
 use mox_platform_macos::{
     backend_for, start_capture, ActiveCapture, BackendAvailability, CaptureStatsSnapshot,
     LinearResampler,
 };
-use mox_stt::{SileroVad, WhisperEngine};
 use mox_translator::{ServiceConfig, ServiceStats, SubtitleService};
+
+use crate::stt_helper::{HelperEvent, HelperPaths, HelperState, SttHelperProcess};
 
 /// Capacity of the capture -> speech worker queue, in 16 kHz frames.
 const SPEECH_QUEUE_CAPACITY: usize = 64;
 
-/// How often the worker tries to service queued audio while idle.
-const WORKER_POLL: Duration = Duration::from_millis(50);
+/// How often the worker drains helper events while idle.
+const WORKER_POLL: Duration = Duration::from_millis(20);
+
+/// How often the worker checks that the helper is still alive.
+const HELPER_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Coarse state of the speech pipeline, rendered by the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SttState {
-    /// No model loaded and no worker running.
+    /// No helper running and no worker.
     Idle,
-    /// A worker is starting or VAD has not seen speech yet.
+    /// The helper process is starting.
+    Starting,
+    /// The helper is loading the whisper model.
+    LoadingModel,
+    /// The helper is ready and VAD has not seen speech yet.
     Listening,
     /// VAD currently reports speech.
     Speech,
-    /// whisper.cpp is decoding.
+    /// whisper.cpp is decoding (in the helper).
     Transcribing,
-    /// The worker stopped after an error.
+    /// The helper stopped after an error.
     Failed,
 }
 
@@ -74,10 +82,23 @@ impl SttState {
     pub fn label(self) -> &'static str {
         match self {
             SttState::Idle => "Idle",
+            SttState::Starting => "Starting",
+            SttState::LoadingModel => "Loading Model",
             SttState::Listening => "Listening",
             SttState::Speech => "Speech Detected",
             SttState::Transcribing => "Transcribing",
             SttState::Failed => "STT Failed",
+        }
+    }
+
+    fn from_helper(state: HelperState) -> Self {
+        match state {
+            HelperState::Stopped => SttState::Idle,
+            HelperState::Starting => SttState::Starting,
+            HelperState::LoadingModel => SttState::LoadingModel,
+            HelperState::Ready => SttState::Listening,
+            HelperState::Transcribing => SttState::Transcribing,
+            HelperState::Failed => SttState::Failed,
         }
     }
 }
@@ -232,9 +253,11 @@ impl SttStatus {
     fn get(&self) -> SttState {
         match self.state.load(Ordering::Relaxed) {
             0 => SttState::Idle,
-            1 => SttState::Listening,
-            2 => SttState::Speech,
-            3 => SttState::Transcribing,
+            1 => SttState::Starting,
+            2 => SttState::LoadingModel,
+            3 => SttState::Listening,
+            4 => SttState::Speech,
+            5 => SttState::Transcribing,
             _ => SttState::Failed,
         }
     }
@@ -295,9 +318,25 @@ impl AudioFrameSink for CaptureSink {
 /// Owns the running STT worker thread.
 struct SpeechWorker {
     sender: Option<mpsc::SyncSender<AudioFrame>>,
+    control: mpsc::Sender<WorkerControl>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     dropped: Arc<AtomicU64>,
+}
+
+/// Out-of-band commands from the runtime to the worker thread.
+enum WorkerControl {
+    Pause,
+    Resume,
+    /// Flush the trailing segment; the worker keeps running.
+    Flush,
+}
+
+impl WorkerControl {
+    /// The flush command exists for hosts that want to close the current
+    /// utterance without stopping capture.
+    #[allow(dead_code)]
+    const ALL: [WorkerControl; 3] = [WorkerControl::Pause, WorkerControl::Resume, WorkerControl::Flush];
 }
 
 impl SpeechWorker {
@@ -310,19 +349,24 @@ impl SpeechWorker {
             let _ = handle.join();
         }
     }
+
+    fn send_control(&self, control: WorkerControl) {
+        let _ = self.control.send(control);
+    }
 }
 
 /// Everything one speech worker needs.
+///
+/// The worker no longer runs VAD or whisper itself: it forwards audio to the
+/// STT helper process over IPC and turns the helper's transcripts into
+/// subtitle events (translation still happens in this process).
 struct WorkerContext {
-    vad: SileroVad,
-    whisper: WhisperEngine,
-    stream: SpeechStream,
+    helper: SttHelperProcess,
     /// Translation of recognized text; `None` when no Qwen model is installed
     /// (the worker then passes source text through and reports it).
     translator: Option<SubtitleService>,
     assembler: SubtitleAssembler,
     publisher: BridgePublisher,
-    language: Option<Language>,
     status: Arc<SttStatus>,
     metrics: Arc<Metrics>,
     last_subtitle: Arc<std::sync::Mutex<Option<String>>>,
@@ -335,41 +379,21 @@ struct WorkerContext {
 }
 
 impl WorkerContext {
-    /// Run one recognizer result into subtitle events.
-    fn transcribe(&mut self, update: SpeechUpdate) {
+    /// Run one recognized segment into subtitle events.
+    fn transcribe(&mut self, segment: SpeechSegment) {
         self.status.set(SttState::Transcribing);
         // Audio capture and VAD timestamps for this segment (session-relative).
-        let timing = self.stage_timings.entry(update.segment_id).or_default();
-        timing.capture = update.speech_start;
+        let timing = self.stage_timings.entry(segment.segment_id).or_default();
+        timing.capture = segment.start;
         timing.vad = self.origin.elapsed();
-        let result = match update.kind {
-            SpeechSegmentKind::Partial => self.whisper.transcribe_partial(
-                update.segment_id,
-                &update.audio,
-                self.language.clone(),
-            ),
-            SpeechSegmentKind::Final => self.whisper.transcribe_final(
-                update.segment_id,
-                &update.audio,
-                self.language.clone(),
-            ),
-        };
-        let segment = match result {
-            Ok(segment) => segment,
-            Err(_) => {
-                self.status.set(SttState::Listening);
-                return;
-            }
-        };
-        if segment.is_empty() {
+        timing.stt = self.origin.elapsed();
+        if segment.text.is_empty() {
             self.status.set(SttState::Listening);
             return;
         }
-        if let Some(timing) = self.stage_timings.get_mut(&update.segment_id) {
-            timing.stt = self.origin.elapsed();
-        }
         let language = segment.language.clone();
-        let purpose = match update.kind {
+        let kind = segment.kind;
+        let purpose = match kind {
             SpeechSegmentKind::Partial => TranslationPurpose::Instant,
             SpeechSegmentKind::Final => TranslationPurpose::Final,
         };
@@ -377,15 +401,23 @@ impl WorkerContext {
         let Some(translator) = self.translator.as_mut() else {
             // No translation model: publish the source text unchanged. The
             // Vietnamese field never claims to be a translation.
-            let event = match update.kind {
-                SpeechSegmentKind::Partial => {
-                    self.assembler
-                        .instant(&update, language, &segment.text, &segment.text)
-                }
-                SpeechSegmentKind::Final => {
-                    self.assembler
-                        .final_(&update, language, &segment.text, &segment.text)
-                }
+            let event = match kind {
+                SpeechSegmentKind::Partial => self.assembler.instant_text(
+                    segment.segment_id,
+                    segment.start,
+                    segment.end,
+                    language,
+                    &segment.text,
+                    &segment.text,
+                ),
+                SpeechSegmentKind::Final => self.assembler.final_text(
+                    segment.segment_id,
+                    segment.start,
+                    segment.end,
+                    language,
+                    &segment.text,
+                    &segment.text,
+                ),
             };
             if let Some(event) = event {
                 self.publish(event);
@@ -398,10 +430,10 @@ impl WorkerContext {
         // is served first by the coordinator, so a pending Final is never
         // delayed by Instant revisions.
         translator.submit(
-            update.segment_id,
+            segment.segment_id,
             purpose,
-            update.speech_start,
-            update.speech_end,
+            segment.start,
+            segment.end,
             language,
             segment.text,
         );
@@ -466,43 +498,116 @@ impl WorkerContext {
         }
     }
 
-    /// Worker loop: drain audio, run VAD, transcribe closed segments.
-    fn run(mut self, receiver: mpsc::Receiver<AudioFrame>, stop: Arc<AtomicBool>) {
-        self.status.set(SttState::Listening);
+    /// Worker loop: forward audio to the helper, drain its transcripts, and
+    /// detect helper death without ever blocking the runtime thread.
+    fn run(
+        mut self,
+        receiver: mpsc::Receiver<AudioFrame>,
+        control: mpsc::Receiver<WorkerControl>,
+        stop: Arc<AtomicBool>,
+    ) {
+        self.status.set(SttState::Starting);
+        let mut last_liveness = Instant::now();
         while !stop.load(Ordering::SeqCst) {
-            let frame = match receiver.recv_timeout(WORKER_POLL) {
-                Ok(frame) => frame,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            // Control messages take priority so Pause/Stop are prompt.
+            while let Ok(control) = control.try_recv() {
+                match control {
+                    WorkerControl::Pause => {
+                        let _ = self.helper.pause();
+                    }
+                    WorkerControl::Resume => {
+                        let _ = self.helper.resume();
+                    }
+                    WorkerControl::Flush => {
+                        let _ = self.helper.stop_stream();
+                    }
+                }
+            }
+            match receiver.recv_timeout(WORKER_POLL) {
+                Ok(frame) => {
+                    if let Err(error) = self.helper.send_audio(&frame) {
+                        self.fail(&error.to_string());
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-            let vad_frames: Vec<VadFrame> = match self.vad.process(frame.samples()) {
-                Ok(frames) => frames,
-                Err(_) => {
-                    self.status.set(SttState::Failed);
+            }
+            while let Some(event) = self.helper.try_event() {
+                if !self.handle_event(event) {
+                    self.status.set_speech(false);
+                    self.status.set(SttState::Idle);
+                    return;
+                }
+            }
+            if last_liveness.elapsed() >= HELPER_LIVENESS_INTERVAL {
+                last_liveness = Instant::now();
+                if !self.helper.is_alive() {
+                    self.fail("the STT helper process exited unexpectedly");
                     break;
                 }
-            };
-            self.status.set_speech(self.vad.in_speech());
-            let updates = self.stream.push(&frame, &vad_frames);
-            self.status.set(if self.stream.in_speech() {
-                SttState::Speech
-            } else {
-                SttState::Listening
-            });
-            for update in updates {
-                if update.kind == SpeechSegmentKind::Final {
-                    self.metrics.segments.fetch_add(1, Ordering::Relaxed);
-                }
-                self.transcribe(update);
             }
         }
-        // Flush the trailing speech run so a Stop does not lose it.
-        let _ = self.vad.finish();
-        for update in self.stream.finish() {
-            self.transcribe(update);
+        // Flush the trailing speech run so a Stop does not lose it, then let
+        // the supervisor shut the helper down.
+        let _ = self.helper.stop_stream();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match self.helper.try_event() {
+                Some(event) => {
+                    if !self.handle_event(event) {
+                        break;
+                    }
+                }
+                None => thread::sleep(Duration::from_millis(10)),
+            }
         }
         self.status.set_speech(false);
         self.status.set(SttState::Idle);
+    }
+
+    /// Apply one helper event. Returns `false` when the helper is gone.
+    fn handle_event(&mut self, event: HelperEvent) -> bool {
+        match event {
+            HelperEvent::State(state) => {
+                let stt = SttState::from_helper(state);
+                self.status.set(stt);
+                true
+            }
+            HelperEvent::Partial(segment) | HelperEvent::Final(segment) => {
+                self.transcribe(segment);
+                true
+            }
+            HelperEvent::SpeechActivity { active } => {
+                self.status.set_speech(active);
+                if active {
+                    self.status.set(SttState::Speech);
+                } else if self.status.get() == SttState::Speech {
+                    self.status.set(SttState::Listening);
+                }
+                true
+            }
+            HelperEvent::Error {
+                message, fatal, ..
+            } => {
+                if fatal {
+                    self.fail(&message);
+                    false
+                } else {
+                    eprintln!("[mox-speech] STT helper error: {message}");
+                    true
+                }
+            }
+            HelperEvent::Exited => false,
+        }
+    }
+
+    fn fail(&mut self, message: &str) {
+        eprintln!("[mox-speech] {message}");
+        if let Ok(mut slot) = self.last_subtitle.lock() {
+            *slot = None;
+        }
+        self.status.set(SttState::Failed);
     }
 }
 
@@ -526,6 +631,8 @@ pub struct Runtime {
     model_root: Option<PathBuf>,
     /// Explicit whisper model path; `None` resolves from the model root.
     stt_model_path: Option<PathBuf>,
+    /// Where the STT helper executable and its socket live.
+    helper_paths: HelperPaths,
     /// Explicit Qwen GGUF path; `None` resolves from the model root.
     translation_model_path: Option<PathBuf>,
     recognition_language: Option<Language>,
@@ -578,6 +685,7 @@ impl Runtime {
             bridge_port: mox_local_bridge::DEFAULT_PORT,
             model_root: None,
             stt_model_path: None,
+            helper_paths: HelperPaths::discover(),
             translation_model_path: None,
             recognition_language: None,
             translation_stats: Arc::new(std::sync::Mutex::new(ServiceStats::default())),
@@ -661,6 +769,13 @@ impl Runtime {
     /// Use a specific whisper ggml model file.
     pub fn with_stt_model(mut self, path: impl Into<PathBuf>) -> Self {
         self.stt_model_path = Some(path.into());
+        self
+    }
+
+    /// Override where the helper executable and its IPC socket are found
+    /// (tests and non-bundled layouts).
+    pub fn with_helper_paths(mut self, paths: HelperPaths) -> Self {
+        self.helper_paths = paths;
         self
     }
 
@@ -963,10 +1078,12 @@ impl Runtime {
         Ok(id)
     }
 
-    /// Start speech recognition and (where available) audio capture.
+    /// Start speech recognition (STT helper process) and, where available,
+    /// audio capture.
     ///
-    /// Fails honestly when no whisper model is installed; capture errors are
-    /// recorded but do not stop the session so the extension can still pair.
+    /// Fails honestly when no whisper model is installed or the helper cannot
+    /// start; capture errors are recorded but do not stop the session so the
+    /// extension can still pair.
     pub fn start_capture(&mut self) -> Result<(), RuntimeError> {
         if self.worker.is_some() {
             return Ok(());
@@ -983,11 +1100,18 @@ impl Runtime {
         let model_path = self.resolve_stt_model().ok_or_else(|| {
             RuntimeError::Stt("no whisper model found (expected stt/*.bin)".to_owned())
         })?;
-        let mut whisper = WhisperEngine::new();
-        whisper
-            .load_model(&model_path)
-            .map_err(|error| RuntimeError::Stt(error.to_string()))?;
-        let vad = SileroVad::new().map_err(|error| RuntimeError::Stt(error.to_string()))?;
+        self.stt_status.set(SttState::Starting);
+        // Whisper inference lives in the helper process: this binary never
+        // links whisper.cpp, so its ggml can never collide with llama.cpp's.
+        let helper = match SttHelperProcess::start(&self.helper_paths, &model_path) {
+            Ok(helper) => helper,
+            Err(error) => {
+                self.stt_status.set(SttState::Failed);
+                self.last_error = Some(error.to_string());
+                return Err(RuntimeError::Stt(error.to_string()));
+            }
+        };
+        self.stt_status.set(SttState::Listening);
 
         // Translation is optional: without a Qwen GGUF the pipeline still
         // runs and publishes source text, and the snapshot reports the
@@ -1008,18 +1132,18 @@ impl Runtime {
             None => None,
         };
 
+        // Bounded queues both ways: capture drops (never blocks) into the
+        // worker, and the worker drops control messages it cannot deliver.
         let (sender, receiver) = mpsc::sync_channel(SPEECH_QUEUE_CAPACITY);
+        let (control, control_receiver) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
 
         let context = WorkerContext {
-            vad,
-            whisper,
-            stream: SpeechStream::new(StreamConfig::default()),
+            helper,
             translator,
             assembler: SubtitleAssembler::new(session_id),
             publisher,
-            language: self.recognition_language.clone(),
             status: Arc::clone(&self.stt_status),
             metrics: Arc::clone(&self.metrics),
             last_subtitle: Arc::clone(&self.last_subtitle),
@@ -1032,10 +1156,11 @@ impl Runtime {
         let worker_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("mox-speech".into())
-            .spawn(move || context.run(receiver, worker_stop))
+            .spawn(move || context.run(receiver, control_receiver, worker_stop))
             .map_err(|error| RuntimeError::Stt(error.to_string()))?;
         self.worker = Some(SpeechWorker {
             sender: Some(sender.clone()),
+            control,
             stop,
             handle: Some(handle),
             dropped: Arc::clone(&dropped),
@@ -1113,6 +1238,9 @@ impl Runtime {
                 .pause()
                 .map_err(|e| RuntimeError::Session(e.to_string()))?;
         }
+        if let Some(worker) = self.worker.as_ref() {
+            worker.send_control(WorkerControl::Pause);
+        }
         self.stop_capture();
         Ok(())
     }
@@ -1123,6 +1251,9 @@ impl Runtime {
             session
                 .resume()
                 .map_err(|e| RuntimeError::Session(e.to_string()))?;
+        }
+        if let Some(worker) = self.worker.as_ref() {
+            worker.send_control(WorkerControl::Resume);
         }
         // Resume real capture; in a headless/permissionless host this reports
         // an honest error instead of faking audio.

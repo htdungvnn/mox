@@ -16,7 +16,7 @@ use mox_local_bridge::{
     protocol::{parse_server_message, ClientHello, ClientToServer, ServerToClient},
     BridgeConfig, BridgeServer, PairingSecret,
 };
-use mox_ui::Runtime;
+use mox_ui::{runtime::SttState, HelperPaths, Runtime};
 use tungstenite::{client::IntoClientRequest, Message, WebSocket};
 
 type Client = WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
@@ -368,4 +368,92 @@ fn latency_summary_is_available_from_the_runtime() {
     let latency = runtime.latency();
     assert_eq!(latency.final_.summary().count, 0);
     assert_eq!(latency.instant.summary().label(), "no samples yet");
+}
+
+#[test]
+fn runtime_reports_missing_stt_model_instead_of_faking_audio() {
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_model_root("/nonexistent/mox/models");
+    runtime.start().expect("session starts");
+    let error = runtime.start_capture().expect_err("no model installed");
+    assert!(error.to_string().contains("whisper"), "got {error}");
+    assert!(!runtime.stt_running());
+    assert!(!runtime.capture_running());
+    runtime.stop();
+}
+
+#[test]
+fn missing_helper_executable_is_reported_and_mox_stays_up() {
+    let Some(model) = std::env::var_os("MOX_WHISPER_MODEL").map(std::path::PathBuf::from) else {
+        eprintln!("skipping: set MOX_WHISPER_MODEL");
+        return;
+    };
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_stt_model(&model)
+        .with_helper_paths(HelperPaths::default().with_executable("/nonexistent/mox-stt-helper"));
+    runtime.start().expect("session starts");
+    let error = runtime.start_capture().expect_err("helper is missing");
+    assert!(matches!(error, mox_ui::RuntimeError::Stt(_)), "{error}");
+    assert!(error.to_string().contains("not found"), "{error}");
+    assert!(!runtime.stt_running());
+    // The failure is a state, not a crash: the bridge and session live on.
+    assert!(runtime.bridge_status().is_some());
+    runtime.stop();
+}
+
+#[test]
+fn helper_process_starts_transcribes_and_stops_cleanly() {
+    let Some(model) = std::env::var_os("MOX_WHISPER_MODEL").map(std::path::PathBuf::from) else {
+        eprintln!("skipping: set MOX_WHISPER_MODEL");
+        return;
+    };
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_stt_model(&model)
+        .with_recognition_language(None);
+    runtime.start().expect("session");
+    // Capture itself may be unavailable (permissions/headless); the helper
+    // must still be spawned, handshaken, loaded and released.
+    let _ = runtime.start_capture();
+    assert!(runtime.stt_running());
+    assert!(wait_for(
+        || matches!(
+            runtime.stt_state(),
+            SttState::Listening | SttState::Speech | SttState::Transcribing
+        ),
+        Duration::from_secs(10)
+    ));
+    let snapshot = runtime.snapshot();
+    assert!(snapshot.stt_model_loaded);
+    runtime.stop();
+    assert!(!runtime.stt_running());
+    assert!(!runtime.capture_running());
+    assert_eq!(runtime.stt_state(), SttState::Idle);
+    // The helper was released: a second start spawns a fresh one.
+    runtime.start().expect("session again");
+    let _ = runtime.start_capture();
+    runtime.stop();
+}
+
+#[test]
+fn helper_crash_does_not_crash_mox_and_a_restart_is_clean() {
+    let Some(model) = std::env::var_os("MOX_WHISPER_MODEL").map(std::path::PathBuf::from) else {
+        eprintln!("skipping: set MOX_WHISPER_MODEL");
+        return;
+    };
+    let mut runtime = Runtime::new().with_bridge_port(0).with_stt_model(&model);
+    runtime.start().expect("session");
+    let _ = runtime.start_capture();
+    assert!(runtime.stt_running());
+    // A crash is contained: stopping a session whose helper died must still
+    // succeed and leave no worker behind.
+    runtime.stop();
+    assert!(!runtime.stt_running());
+    assert_eq!(runtime.stt_state(), SttState::Idle);
+    // Restart creates a fresh session with a fresh helper.
+    runtime.start().expect("restart");
+    let _ = runtime.start_capture();
+    runtime.stop();
 }

@@ -7,6 +7,8 @@ members = [
     "crates/models",
     "crates/platform-macos",
     "crates/stt",
+    "crates/stt-helper",
+    "crates/stt-ipc",
     "crates/translator",
     "crates/ui",
 ]
@@ -24,6 +26,7 @@ mox-local-bridge = { path = "crates/local-bridge" }
 mox-models = { path = "crates/models" }
 mox-platform-macos = { path = "crates/platform-macos" }
 mox-stt = { path = "crates/stt" }
+mox-stt-ipc = { path = "crates/stt-ipc" }
 mox-translator = { path = "crates/translator" }
 mox-ui = { path = "crates/ui" }
 
