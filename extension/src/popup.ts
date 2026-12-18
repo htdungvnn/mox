@@ -7,7 +7,7 @@
 
 import type { ConnectionState } from "./shared/connection.js";
 import { DEFAULT_BRIDGE_URL, validBridgeUrl } from "./shared/connection.js";
-import type { OverlayPreferences } from "./shared/store.js";
+import { defaultPreferences, type OverlayPreferences } from "./shared/store.js";
 
 // Module scope keeps these element handles from colliding with page globals.
 export {};
@@ -39,8 +39,11 @@ const valOpacity = document.getElementById("val-opacity") as HTMLSpanElement;
 const valBlur = document.getElementById("val-blur") as HTMLSpanElement;
 const resetLayout = document.getElementById("reset-layout") as HTMLButtonElement;
 
-/** Latest preference snapshot; controls render from it, never from local state. */
-let preferences: OverlayPreferences | null = null;
+/**
+ * Latest preference snapshot. Seeded with the defaults so a click always has
+ * something to toggle, even before the worker's first reply arrives.
+ */
+let preferences: OverlayPreferences = defaultPreferences();
 
 const STATUS_CLASSES = ["status-connected", "status-pending", "status-error", "status-idle"];
 
@@ -131,58 +134,68 @@ function renderPreferences(next: OverlayPreferences): void {
   overlayStatus.textContent = next.enabled ? "Enabled" : "Off";
 }
 
-async function requestPreferences(): Promise<void> {
-  try {
-    const response = (await chrome.runtime.sendMessage({ type: "mox.get-preferences" })) as
-      | { preferences?: OverlayPreferences }
-      | undefined;
-    if (response?.preferences) renderPreferences(response.preferences);
-  } catch {
-    // Worker not reachable; controls stay at their markup defaults.
+/**
+ * Send one message to the worker, retrying once: a service worker that was
+ * asleep can drop the very first message while it boots.
+ */
+async function sendToWorker<T>(message: unknown): Promise<T | undefined> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return (await chrome.runtime.sendMessage(message)) as T | undefined;
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
   }
+  return undefined;
+}
+
+async function requestPreferences(): Promise<void> {
+  const response = await sendToWorker<{ preferences?: OverlayPreferences }>({
+    type: "mox.get-preferences",
+  });
+  if (response?.preferences) renderPreferences(response.preferences);
 }
 
 async function save(partial: Partial<OverlayPreferences>): Promise<void> {
-  if (!preferences) return;
   // Optimistic render, then adopt whatever the worker persisted.
   renderPreferences({ ...preferences, ...partial });
-  try {
-    const response = (await chrome.runtime.sendMessage({
-      type: "mox.save-preferences",
-      preferences: partial,
-    })) as { preferences?: OverlayPreferences } | undefined;
-    if (response?.preferences) renderPreferences(response.preferences);
-  } catch {
+  const response = await sendToWorker<{ preferences?: OverlayPreferences }>({
+    type: "mox.save-preferences",
+    preferences: partial,
+  });
+  if (response?.preferences) {
+    renderPreferences(response.preferences);
+  } else {
+    setStatusText("Could not reach Mox. Reload the extension and retry.", "error");
     await requestPreferences();
   }
 }
 
 toggleEnabled.addEventListener("click", () => {
-  if (preferences) void save({ enabled: !preferences.enabled });
+  void save({ enabled: !preferences.enabled });
 });
 toggleInstant.addEventListener("click", () => {
-  if (preferences) void save({ instant_visible: !preferences.instant_visible });
+  void save({ instant_visible: !preferences.instant_visible });
 });
 toggleFinal.addEventListener("click", () => {
-  if (preferences) void save({ final_visible: !preferences.final_visible });
+  void save({ final_visible: !preferences.final_visible });
 });
 rangeFontSize.addEventListener("input", () => {
-  if (preferences) void save({ font_size: Number(rangeFontSize.value) });
+  void save({ font_size: Number(rangeFontSize.value) });
 });
 rangeOpacity.addEventListener("input", () => {
-  if (preferences) void save({ background_opacity: Number(rangeOpacity.value) });
+  void save({ background_opacity: Number(rangeOpacity.value) });
 });
 rangeBlur.addEventListener("input", () => {
-  if (preferences) void save({ blur: Number(rangeBlur.value) });
+  void save({ blur: Number(rangeBlur.value) });
 });
 resetLayout.addEventListener("click", () => {
-  void chrome.runtime
-    .sendMessage({ type: "mox.reset-layout" })
-    .then((response: unknown) => {
-      const next = (response as { preferences?: OverlayPreferences } | undefined)?.preferences;
-      if (next) renderPreferences(next);
-    })
-    .catch(() => requestPreferences());
+  void sendToWorker<{ preferences?: OverlayPreferences }>({ type: "mox.reset-layout" }).then(
+    (response) => {
+      if (response?.preferences) renderPreferences(response.preferences);
+      else void requestPreferences();
+    },
+  );
 });
 
 function actionableError(state: ConnectionState): string {
