@@ -93,14 +93,15 @@ mod tests {
 
     #[test]
     fn minimal_arguments_parse_with_defaults() {
+        let socket_path = std::env::temp_dir().join("mox/stt-1.sock");
         let args = HelperArgs::parse([
             "--socket".to_owned(),
-            "/tmp/mox/stt-1.sock".to_owned(),
+            socket_path.to_str().expect("utf8 socket path").to_owned(),
             "--token".to_owned(),
             token(),
         ])
         .expect("parse");
-        assert_eq!(args.socket, PathBuf::from("/tmp/mox/stt-1.sock"));
+        assert_eq!(args.socket, socket_path);
         assert_eq!(args.idle_timeout, Duration::from_secs(30));
         assert_eq!(args.heartbeat_timeout, Duration::from_secs(10));
     }
