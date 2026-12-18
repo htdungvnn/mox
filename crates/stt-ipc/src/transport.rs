@@ -1,6 +1,9 @@
-//! Local-only IPC transport: a Unix domain socket on Unix (macOS, Linux),
-//! with the path/secret policy abstracted so a Windows named-pipe backend can
-//! be added without touching the protocol or the supervisors.
+//! Local-only IPC transport.
+//!
+//! macOS and Linux use a Unix domain socket at the path the supervisor
+//! passes. Windows uses a TCP listener bound to `127.0.0.1` and writes that
+//! port into the same path, so the helper and the supervisor keep the
+//! existing path-based API. The handshake token still authenticates the peer.
 //!
 //! Security properties enforced here:
 //!
@@ -71,7 +74,8 @@ pub fn validate_socket_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Windows placeholder for the abstract transport address.
+/// Reserved pipe name for a future named-pipe backend. The Windows transport
+/// in this module is loopback TCP addressed by [`socket_path`].
 pub fn pipe_name(pid: u32, token: &str) -> String {
     format!(r"\\.\pipe\mox-stt-{pid}-{}", token_suffix(token))
 }
@@ -197,19 +201,137 @@ mod unix {
     }
 }
 
+#[cfg(windows)]
+mod windows {
+    use std::{
+        io,
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        path::Path,
+        time::Duration,
+    };
+
+    use super::{read_envelope, restrict_permissions, write_envelope, TransportError};
+    use crate::Envelope;
+
+    /// Listen on loopback and publish the chosen port at `path`.
+    pub fn bind(path: &Path) -> io::Result<TcpListener> {
+        // A stale port file from a crashed previous run must not block binding.
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        write_port_file(path, port)?;
+        listener.set_nonblocking(false)?;
+        Ok(listener)
+    }
+
+    /// Connect with a bounded retry loop (the helper may not be listening yet).
+    pub fn connect(path: &Path, timeout: Duration) -> Result<TcpStream, TransportError> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match read_port(path).and_then(|port| TcpStream::connect((Ipv4Addr::LOCALHOST, port))) {
+                Ok(stream) => {
+                    stream.set_nodelay(true)?;
+                    return Ok(stream);
+                }
+                Err(error) if std::time::Instant::now() < deadline => {
+                    let _ = error;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => return Err(TransportError::Io(error)),
+            }
+        }
+    }
+
+    /// Wait for one loopback client within `timeout`.
+    pub fn accept(listener: &TcpListener, timeout: Duration) -> Result<TcpStream, TransportError> {
+        listener.set_nonblocking(true)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, address)) => {
+                    if !address.ip().is_loopback() {
+                        drop(stream);
+                        continue;
+                    }
+                    stream.set_nonblocking(false)?;
+                    stream.set_nodelay(true)?;
+                    return Ok(stream);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(TransportError::Timeout);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => return Err(TransportError::Io(error)),
+            }
+        }
+    }
+
+    /// Blocking handshake exchange used by tests and simple peers.
+    pub fn exchange(
+        stream: &mut TcpStream,
+        request: &Envelope,
+    ) -> Result<Envelope, TransportError> {
+        write_envelope(stream, request)?;
+        read_envelope(stream)
+    }
+
+    fn write_port_file(path: &Path, port: u16) -> io::Result<()> {
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        let temporary = Path::new(&temporary);
+        std::fs::write(temporary, port.to_string())?;
+        restrict_permissions(temporary, 0o600)?;
+        if let Err(error) = std::fs::rename(temporary, path) {
+            let _ = std::fs::remove_file(temporary);
+            return Err(error);
+        }
+        restrict_permissions(path, 0o600)
+    }
+
+    fn read_port(path: &Path) -> io::Result<u16> {
+        let text = std::fs::read_to_string(path)?;
+        let port = text.trim().parse::<u16>().map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPC port file {}: {error}", path.display()),
+            )
+        })?;
+        if port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("IPC port file {} has port 0", path.display()),
+            ));
+        }
+        Ok(port)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("mox-stt-ipc transport supports Unix domain sockets and Windows loopback TCP");
+
 #[cfg(unix)]
 pub use unix::{accept, bind, connect, exchange};
+#[cfg(windows)]
+pub use windows::{accept, bind, connect, exchange};
 
-/// One IPC connection. Today a Unix domain socket; a Windows named-pipe
-/// handle would be substituted here without changing the protocol.
+/// One IPC connection.
 #[cfg(unix)]
 pub type Connection = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+pub type Connection = std::net::TcpStream;
 
 /// Bound listener for [`Connection`]s.
 #[cfg(unix)]
 pub type Listener = std::os::unix::net::UnixListener;
+#[cfg(windows)]
+pub type Listener = std::net::TcpListener;
 
 /// Apply a read timeout to a connection (bounds every blocking read).
+#[cfg(any(unix, windows))]
 pub fn set_read_timeout(
     connection: &Connection,
     timeout: Option<std::time::Duration>,
@@ -218,6 +340,7 @@ pub fn set_read_timeout(
 }
 
 /// Apply a write timeout to a connection (bounds every blocking write).
+#[cfg(any(unix, windows))]
 pub fn set_write_timeout(
     connection: &Connection,
     timeout: Option<std::time::Duration>,
@@ -295,6 +418,63 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        let path_clone = path.clone();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept(&listener, std::time::Duration::from_secs(5)).expect("accept");
+            let request = read_envelope(&mut stream).expect("read");
+            assert_eq!(
+                request,
+                Envelope::client(ClientMessage::Hello(Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    auth_token: "t".into(),
+                    language: None,
+                    heartbeat_ms: 2000,
+                }))
+            );
+            write_envelope(
+                &mut stream,
+                &Envelope::helper(HelperMessage::HelloAck {
+                    protocol_version: PROTOCOL_VERSION,
+                    heartbeat_ms: 2000,
+                }),
+            )
+            .expect("write");
+        });
+        let mut client = connect(&path_clone, std::time::Duration::from_secs(5)).expect("connect");
+        let request = Envelope::client(ClientMessage::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            auth_token: "t".into(),
+            language: None,
+            heartbeat_ms: 2000,
+        }));
+        let reply = exchange(&mut client, &request).expect("exchange");
+        assert_eq!(
+            reply,
+            Envelope::helper(HelperMessage::HelloAck {
+                protocol_version: PROTOCOL_VERSION,
+                heartbeat_ms: 2000
+            })
+        );
+        server.join().expect("server");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn loopback_roundtrips_messages() {
+        let dir = std::env::temp_dir().join(format!(
+            "mox-ipc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        prepare_socket_dir(&dir).expect("dir");
+        let path = socket_path(&dir, std::process::id());
+        let listener = bind(&path).expect("bind");
+        let published = std::fs::read_to_string(&path).expect("port file");
+        assert!(published.trim().parse::<u16>().unwrap() > 0);
         let path_clone = path.clone();
         let server = std::thread::spawn(move || {
             let mut stream = accept(&listener, std::time::Duration::from_secs(5)).expect("accept");
