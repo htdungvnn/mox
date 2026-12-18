@@ -83,8 +83,12 @@ pub fn tag(text: impl Into<SharedString>, tint: u32, on_tint: u32) -> Div {
 }
 
 /// Primary button (`bg-accent-blue text-on-accent-blue rounded`).
-pub fn primary_button(label: impl IntoElement) -> Stateful<Div> {
-    button_shell("mox-primary-button", label)
+///
+/// `id` must be unique among simultaneously rendered elements: GPUI keys
+/// click state by element id, and duplicate ids drop clicks.
+pub fn primary_button(id: impl Into<SharedString>, label: impl IntoElement) -> Stateful<Div> {
+    button_shell(id.into().as_ref().to_owned(), label)
+        .w_full()
         .bg(surface(tokens::ACCENT_BLUE))
         .text_color(surface(tokens::ON_ACCENT_BLUE))
         .font_weight(FontWeight::MEDIUM)
@@ -92,8 +96,8 @@ pub fn primary_button(label: impl IntoElement) -> Stateful<Div> {
 }
 
 /// Secondary button (`bg-card border border-border`).
-pub fn secondary_button(label: impl IntoElement) -> Stateful<Div> {
-    button_shell("mox-secondary-button", label)
+pub fn secondary_button(id: impl Into<SharedString>, label: impl IntoElement) -> Stateful<Div> {
+    button_shell(id.into().as_ref().to_owned(), label)
         .bg(surface(tokens::CARD))
         .border_1()
         .border_color(surface(tokens::BORDER))
@@ -102,15 +106,15 @@ pub fn secondary_button(label: impl IntoElement) -> Stateful<Div> {
 }
 
 /// Danger-tinted button used for Stop.
-pub fn danger_button(label: impl IntoElement) -> Stateful<Div> {
-    button_shell("mox-danger-button", label)
+pub fn danger_button(id: impl Into<SharedString>, label: impl IntoElement) -> Stateful<Div> {
+    button_shell(id.into().as_ref().to_owned(), label)
         .bg(surface(tokens::ERROR_RED_TINT))
         .border_1()
         .border_color(surface(tokens::ERROR_RED))
         .text_color(surface(tokens::ON_ERROR_RED_TINT))
 }
 
-fn button_shell(id: &'static str, label: impl IntoElement) -> Stateful<Div> {
+fn button_shell(id: String, label: impl IntoElement) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -125,9 +129,12 @@ fn button_shell(id: &'static str, label: impl IntoElement) -> Stateful<Div> {
 }
 
 /// Footer-style small action (`px-2 py-1 rounded-sm bg-bg border`).
-pub fn footer_action(label: impl Into<SharedString>) -> Stateful<Div> {
+///
+/// `id` must be unique among the actions rendered at the same time: GPUI keys
+/// click state by element id, so two actions sharing one id lose clicks.
+pub fn footer_action(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
-        .id("mox-footer-action")
+        .id(id.into().as_ref().to_owned())
         .flex()
         .items_center()
         .gap_1()

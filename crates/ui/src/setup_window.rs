@@ -182,6 +182,16 @@ impl SetupWindow {
         }
     }
 
+    /// Dismiss the current overlay. Onboarding dismissals are persisted;
+    /// other overlays just close.
+    fn dismiss_overlay(&mut self) {
+        if self.overlay == Overlay::FirstRun {
+            self.complete_onboarding();
+        } else {
+            self.overlay = Overlay::None;
+        }
+    }
+
     /// Sync presentation state from the runtime's current snapshot.
     fn sync_from_runtime(&mut self) {
         let snapshot = self.runtime.snapshot();
@@ -630,7 +640,7 @@ impl SetupWindow {
             .clone()
             .unwrap_or_else(|| "No model selected".to_owned());
         div()
-            .id("mox-model-row")
+            .id(format!("mox-model-row-{label}"))
             .flex()
             .items_center()
             .justify_between()
@@ -689,6 +699,7 @@ impl SetupWindow {
                     })
                     .child(
                         div()
+                            .id(format!("mox-model-change-{label}"))
                             .px_2()
                             .py_0p5()
                             .rounded_sm()
@@ -697,6 +708,12 @@ impl SetupWindow {
                             .border_color(surface(tokens::BORDER))
                             .text_size(px(11.0))
                             .text_color(surface(tokens::TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(surface(tokens::CARD_HOVER)))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.overlay = Overlay::ModelManager;
+                                cx.notify();
+                            }))
                             .child("Change"),
                     ),
             )
@@ -765,7 +782,7 @@ impl SetupWindow {
         };
 
         div()
-            .id(label)
+            .id(format!("mox-toggle-{label}"))
             .flex()
             .flex_col()
             .gap_1()
@@ -776,11 +793,23 @@ impl SetupWindow {
             .border_color(surface(tokens::BORDER))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _window, cx| {
-                match which {
+                // Flip the visible state, then push it to the runtime so the
+                // pipeline honors it and the choice persists.
+                let (instant, final_) = match which {
                     InstantOrFinal::Instant => {
-                        this.model.instant_enabled = !this.model.instant_enabled
+                        this.model.instant_enabled = !this.model.instant_enabled;
+                        (this.model.instant_enabled, this.model.final_enabled)
                     }
-                    InstantOrFinal::Final => this.model.final_enabled = !this.model.final_enabled,
+                    InstantOrFinal::Final => {
+                        this.model.final_enabled = !this.model.final_enabled;
+                        (this.model.instant_enabled, this.model.final_enabled)
+                    }
+                };
+                if let Err(error) = this.runtime.update_config(|config| {
+                    config.translation.instant_enabled = instant;
+                    config.translation.final_enabled = final_;
+                }) {
+                    this.model.error = Some(error.to_string());
                 }
                 cx.notify();
             }))
@@ -907,6 +936,7 @@ impl SetupWindow {
                         .child(
                             div().flex_1().child(
                                 secondary_button(
+                                    "action-pause",
                                     div()
                                         .flex()
                                         .items_center()
@@ -929,6 +959,7 @@ impl SetupWindow {
                         .child(
                             div().flex_1().child(
                                 danger_button(
+                                    "action-stop",
                                     div()
                                         .flex()
                                         .items_center()
@@ -966,6 +997,7 @@ impl SetupWindow {
             area = area
                 .child(
                     primary_button(
+                        "action-start",
                         div()
                             .flex()
                             .items_center()
@@ -1017,44 +1049,53 @@ impl SetupWindow {
                     .items_center()
                     .gap_2()
                     .child(
-                        footer_action(format!("Transcript History ({})", self.model.history_len))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.overlay = Overlay::History;
+                        footer_action(
+                            "footer-history",
+                            format!("Transcript History ({})", self.model.history_len),
+                        )
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.overlay = Overlay::History;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        footer_action("footer-export-srt", "Export SRT").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(latest) = this
+                                    .history
+                                    .sessions()
+                                    .ok()
+                                    .and_then(|s| s.into_iter().next())
+                                {
+                                    this.export_session(&latest.session_id, ExportFormat::Srt);
+                                }
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
                     .child(
-                        footer_action("Export SRT").on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(latest) = this
-                                .history
-                                .sessions()
-                                .ok()
-                                .and_then(|s| s.into_iter().next())
-                            {
-                                this.export_session(&latest.session_id, ExportFormat::Srt);
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        footer_action("Export TXT").on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(latest) = this
-                                .history
-                                .sessions()
-                                .ok()
-                                .and_then(|s| s.into_iter().next())
-                            {
-                                this.export_session(&latest.session_id, ExportFormat::Txt);
-                            }
-                            cx.notify();
-                        })),
+                        footer_action("footer-export-txt", "Export TXT").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(latest) = this
+                                    .history
+                                    .sessions()
+                                    .ok()
+                                    .and_then(|s| s.into_iter().next())
+                                {
+                                    this.export_session(&latest.session_id, ExportFormat::Txt);
+                                }
+                                cx.notify();
+                            },
+                        )),
                     ),
             )
             .child(
-                footer_action("Settings").on_click(cx.listener(|this, _, _window, cx| {
-                    this.overlay = Overlay::Settings;
-                    cx.notify();
-                })),
+                footer_action("footer-settings", "Settings").on_click(cx.listener(
+                    |this, _, _window, cx| {
+                        this.overlay = Overlay::Settings;
+                        cx.notify();
+                    },
+                )),
             )
     }
 
@@ -1104,7 +1145,7 @@ impl SetupWindow {
                                     .cursor_pointer()
                                     .hover(|style| style.text_color(surface(tokens::TEXT_PRIMARY)))
                                     .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.overlay = Overlay::None;
+                                        this.dismiss_overlay();
                                         cx.notify();
                                     }))
                                     .child(icon(Icon::Close, 14.0, tokens::TEXT_MUTED)),
@@ -1222,7 +1263,14 @@ impl SetupWindow {
                     .child(setting(
                         "Startup Behavior",
                         "Keep running in background".to_owned(),
-                    ));
+                    ))
+                    .child(
+                        secondary_button("settings-show-onboarding", "Show Getting Started")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlay = Overlay::FirstRun;
+                                cx.notify();
+                            })),
+                    );
                 Some(self.overlay_panel("Settings", body, cx))
             }
             Overlay::History => Some(self.history_modal(cx)),
@@ -1254,41 +1302,50 @@ impl SetupWindow {
                 let mut action = div().flex().items_center().gap_2();
                 if job_active {
                     let cancel_id = id.clone();
-                    action = action.child(footer_action("Cancel").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.models.cancel_download(&cancel_id);
-                            cx.notify();
-                        },
-                    )));
+                    action =
+                        action.child(footer_action(format!("cancel-{id}"), "Cancel").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.models.cancel_download(&cancel_id);
+                                cx.notify();
+                            }),
+                        ));
                 } else if installed {
                     if !row.active {
                         let select_id = row.id.clone();
-                        action = action.child(footer_action("Select").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if let Err(error) = this.models.select(role, select_id.clone()) {
+                        action =
+                            action.child(footer_action(format!("select-{id}"), "Select").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Err(error) = this.models.select(role, select_id.clone())
+                                    {
+                                        this.model.error = Some(error.to_string());
+                                    }
+                                    cx.notify();
+                                }),
+                            ));
+                    }
+                    let delete_id = row.id.clone();
+                    action =
+                        action.child(footer_action(format!("delete-{id}"), "Delete").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if let Err(error) = this.models.remove(&delete_id) {
                                     this.model.error = Some(error.to_string());
                                 }
                                 cx.notify();
-                            },
-                        )));
-                    }
-                    let delete_id = row.id.clone();
-                    action = action.child(footer_action("Delete").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Err(error) = this.models.remove(&delete_id) {
-                                this.model.error = Some(error.to_string());
-                            }
-                            cx.notify();
-                        },
-                    )));
+                            }),
+                        ));
                 } else {
                     let download_id = id.clone();
-                    action = action.child(footer_action("Download").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.models.start_download(&download_id);
-                            cx.notify();
-                        },
-                    )));
+                    action = action.child(
+                        footer_action(format!("download-{id}"), "Download").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if !this.models.start_download(&download_id) {
+                                    this.model.error =
+                                        Some(format!("Could not start download for {download_id}"));
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    );
                 }
                 group = group.child(
                     div()
@@ -1386,8 +1443,8 @@ impl SetupWindow {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(footer_action("Copy").on_click(cx.listener(
-                                move |this, _, _, cx| {
+                            .child(footer_action(format!("copy-{copy_id}"), "Copy").on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     if let Ok(history) = this.history.load_session(&copy_id) {
                                         let text: Vec<String> = history
                                             .entries()
@@ -1399,26 +1456,28 @@ impl SetupWindow {
                                         ));
                                     }
                                     cx.notify();
-                                },
-                            )))
-                            .child(footer_action("SRT").on_click(cx.listener(
-                                move |this, _, _, cx| {
+                                }),
+                            ))
+                            .child(footer_action(format!("srt-{srt_id}"), "SRT").on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     this.export_session(&srt_id, ExportFormat::Srt);
                                     cx.notify();
-                                },
-                            )))
-                            .child(footer_action("TXT").on_click(cx.listener(
-                                move |this, _, _, cx| {
+                                }),
+                            ))
+                            .child(footer_action(format!("txt-{txt_id}"), "TXT").on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     this.export_session(&txt_id, ExportFormat::Txt);
                                     cx.notify();
-                                },
-                            )))
-                            .child(footer_action("Delete").on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    let _ = this.history.delete_session(&delete_id);
-                                    cx.notify();
-                                },
-                            ))),
+                                }),
+                            ))
+                            .child(
+                                footer_action(format!("delete-{delete_id}"), "Delete").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ = this.history.delete_session(&delete_id);
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
                     ),
             );
         }
@@ -1566,19 +1625,21 @@ impl SetupWindow {
                 div()
                     .flex()
                     .gap_2()
-                    .child(secondary_button("Model Manager").on_click(cx.listener(
+                    .child(secondary_button("onboarding-model-manager", "Model Manager").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.overlay = Overlay::ModelManager;
                             cx.notify();
                         },
                     )))
                     .child(
-                        secondary_button("Skip").on_click(cx.listener(|this, _, _, cx| {
-                            this.complete_onboarding();
+                        // Skip only hides the guide for this session; the
+                        // primary button (or close) persists dismissal.
+                        secondary_button("onboarding-skip", "Skip").on_click(cx.listener(|this, _, _, cx| {
+                            this.overlay = Overlay::None;
                             cx.notify();
                         })),
                     )
-                    .child(primary_button(if ready { "Done" } else { "Skip for now" }).on_click(
+                    .child(primary_button("onboarding-done", if ready { "Done" } else { "Skip for now" }).on_click(
                         cx.listener(|this, _, _, cx| {
                             this.complete_onboarding();
                             cx.notify();
@@ -1636,6 +1697,15 @@ impl Render for SetupWindow {
                 }
                 cx.notify();
             }))
+            // Escape dismisses the open overlay so the window is never trapped.
+            .on_key_down(
+                cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "escape" && this.overlay != Overlay::None {
+                        this.dismiss_overlay();
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.header(cx))
             .child(
                 div()

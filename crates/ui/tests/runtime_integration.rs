@@ -260,6 +260,7 @@ fn settings_apply_to_the_runtime_and_persist() {
             config.audio.source = mox_core::AudioSource::Microphone;
             config.audio.recognition_language = mox_core::RecognitionLanguage::Japanese;
             config.subtitles.font_scale = 1.25;
+            config.translation.instant_enabled = false;
         })
         .expect("update");
     assert_eq!(runtime.capture_source(), mox_core::AudioSource::Microphone);
@@ -271,6 +272,9 @@ fn settings_apply_to_the_runtime_and_persist() {
         .with_settings(store, loaded);
     assert_eq!(reopened.capture_source(), mox_core::AudioSource::Microphone);
     assert_eq!(reopened.config().subtitles.font_scale, 1.25);
+    // Translation toggles persist, and the other one keeps its default.
+    assert!(!reopened.config().translation.instant_enabled);
+    assert!(reopened.config().translation.final_enabled);
     std::fs::remove_dir_all(&dir).ok();
 }
 

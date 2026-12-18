@@ -29,6 +29,8 @@ pub enum JobState {
     /// Bytes were received; the checksum is being verified / finalized.
     Verifying,
     Failed(String),
+    /// Stopped by the user; the partial file is kept for a retry.
+    Cancelled,
     /// Finished this run; the file is installed.
     Done,
 }
@@ -73,6 +75,7 @@ impl ModelRow {
                 },
                 JobState::Verifying => "Verifying…".to_owned(),
                 JobState::Failed(error) => format!("Failed: {error}"),
+                JobState::Cancelled => "Cancelled · retry".to_owned(),
                 JobState::Done => "Installed".to_owned(),
             }
         } else if let Some(size) = self.installed_size {
@@ -233,7 +236,7 @@ impl ModelManager {
                 let result = download::download(entry, &directory, &cancel, &mut progress);
                 let state = match result {
                     Ok(_) => JobState::Done,
-                    Err(DownloadError::Cancelled) => JobState::Failed("Cancelled".to_owned()),
+                    Err(DownloadError::Cancelled) => JobState::Cancelled,
                     Err(DownloadError::Failed(error)) => JobState::Failed(error),
                 };
                 if let Ok(mut jobs) = jobs.lock() {
@@ -348,6 +351,23 @@ mod tests {
         );
         manager.remove(&ModelId::new("ggml-tiny")).expect("remove");
         assert!(manager.rows().iter().all(|row| !row.is_installed()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cancelled_jobs_are_distinct_from_failures() {
+        let root = temp_root("cancelled");
+        let manager = ModelManager::discover(&root);
+        let mut row = manager
+            .rows()
+            .into_iter()
+            .find(|row| row.id == ModelId::new("ggml-tiny"))
+            .expect("tiny");
+        row.job = Some(JobState::Cancelled);
+        assert_eq!(row.status_label(), "Cancelled · retry");
+        assert!(!row.job.as_ref().is_some_and(JobState::is_active));
+        row.job = Some(JobState::Failed("network error".to_owned()));
+        assert!(row.status_label().starts_with("Failed:"));
         std::fs::remove_dir_all(&root).ok();
     }
 
