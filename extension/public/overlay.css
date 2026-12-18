@@ -89,13 +89,19 @@
   bottom: 48px;
   transform: translateX(-50%);
   max-width: 75%;
-  min-width: 160px;
+  /* Stitch: a compact bar, but always wide enough to read a sentence. */
+  min-width: min(320px, 60%);
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
   padding: 8px 16px;
   border-radius: 12px;
+}
+
+.mox-instant.mox-waiting .mox-instant-text {
+  color: #b8b8b8;
+  font-weight: 400;
 }
 
 .mox-instant-text {
@@ -117,12 +123,25 @@
   right: 16px;
   top: 50%;
   transform: translateY(-50%);
-  width: 256px;
+  /* Stitch default: 288px wide, tall enough for several history entries. */
+  width: 288px;
+  min-width: 200px;
+  min-height: 140px;
   max-height: 60%;
   display: flex;
   flex-direction: column;
   overflow: hidden;
   border-radius: 12px;
+}
+
+.mox-final-list:empty::after {
+  content: "";
+}
+
+.mox-final-empty {
+  margin: 0;
+  font-size: calc(var(--mox-font-size) - 3px);
+  color: #b8b8b8;
 }
 
 .mox-final-header {

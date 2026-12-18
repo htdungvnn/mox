@@ -143,6 +143,9 @@ function applyPreferences(): void {
   host.style.setProperty("--mox-font-size", `${prefs.font_size}px`);
   host.dataset.enabled = String(prefs.enabled);
 
+  // While enabled, both regions stay mounted even without subtitle data:
+  // they show a waiting state instead of vanishing. Collapsing Final is only
+  // ever an explicit user action (popup or the panel's own collapse button).
   elements.instant.hidden = !prefs.enabled || !prefs.instant_visible;
   const showFinal = prefs.enabled && prefs.final_visible;
   elements.finalPanel.hidden = !showFinal || prefs.final_collapsed;
@@ -170,12 +173,16 @@ function sameBox(a: RegionBox | null, b: RegionBox | null): boolean {
 function applyBox(element: HTMLElement, which: "instant" | "final"): void {
   const target = which === "instant" ? state.prefs.instant_box : state.prefs.final_box;
   if (target) {
+    // Enforce a readable floor so stale/odd saved boxes can't turn a region
+    // into a pill: Instant stays a full bar, Final stays a real panel.
+    const width = Math.max(target.width, 200);
+    const height = Math.max(target.height, which === "instant" ? 40 : 120);
     element.style.left = `${target.x}px`;
     element.style.top = `${target.y}px`;
     element.style.right = "auto";
     element.style.bottom = "auto";
-    element.style.width = `${target.width}px`;
-    if (which === "final") element.style.height = `${target.height}px`;
+    element.style.width = `${width}px`;
+    if (which === "final") element.style.height = `${height}px`;
     element.style.transform = "none";
   } else {
     element.style.left = "";
@@ -313,10 +320,18 @@ function setBox(which: "instant" | "final", box: RegionBox, element: HTMLElement
 function render(): void {
   const el = ensureOverlay();
   const instantEvent = state.store.instantEvent;
-  el.instantText.textContent = instantEvent?.vietnamese ?? "";
-  el.instant.hidden = !state.prefs.enabled || !state.prefs.instant_visible || !instantEvent;
+  // Empty regions show a waiting line; they are never hidden by data loss.
+  el.instantText.textContent = instantEvent?.vietnamese ?? "Waiting for speech…";
+  el.instant.classList.toggle("mox-waiting", !instantEvent);
+  el.instant.hidden = !state.prefs.enabled || !state.prefs.instant_visible;
 
   el.finalList.replaceChildren();
+  if (state.store.finals.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "mox-final-empty";
+    empty.textContent = "Waiting for speech…";
+    el.finalList.append(empty);
+  }
   for (const entry of state.store.finals) {
     const row = document.createElement("div");
     row.className = "mox-final-entry";

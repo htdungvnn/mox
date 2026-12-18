@@ -147,6 +147,22 @@ try {
   await finalEntry.filter({ hasText: "hello from rust (final)" }).waitFor({ timeout: 15_000 });
   console.log("final rendered");
 
+  // Geometry: the Final region must be a real vertical panel (Stitch: 288px
+  // wide, tall enough for history), not a pill, and Instant must stay a
+  // usable bar. This is the regression the layout fix targets.
+  const finalBox = await shadow(".mox-final").boundingBox();
+  if (!finalBox || finalBox.width < 200 || finalBox.height < 120) {
+    throw new Error(`final panel collapsed: ${JSON.stringify(finalBox)}`);
+  }
+  if (!(await shadow(".mox-final-list").isVisible())) {
+    throw new Error("final history list is not visible");
+  }
+  const instantBox = await shadow(".mox-instant").boundingBox();
+  if (!instantBox || instantBox.width < 200) {
+    throw new Error(`instant bar too small: ${JSON.stringify(instantBox)}`);
+  }
+  console.log("layout verified", JSON.stringify({ finalBox, instantBox }));
+
   const seen = await page.evaluate(() => window.__moxInstantSeen ?? []);
   if (!seen.some((entry) => entry.includes("hello from rust (instant)"))) {
     throw new Error(`instant never rendered; saw ${JSON.stringify(seen)}`);
