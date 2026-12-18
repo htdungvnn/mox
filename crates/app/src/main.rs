@@ -41,7 +41,7 @@ impl Runtime {
             models_root = %self.models.root().display(),
             installed_models = self.models.installed().count(),
             capture_api = %format!("{}/{}", system.name(), microphone.name()),
-            stt_backend = mox_stt::LocalSttEngine::new().backend().name(),
+            stt_backend = mox_ui::HELPER_BACKEND_NAME,
             bridge_port = mox_local_bridge::DEFAULT_PORT,
             queue_capacity = self.coordinator.capacity(),
             final_context_capacity = self.final_context.len(),
@@ -65,8 +65,8 @@ fn main() {
     }
     let history = HistoryStore::new(mox_core::default_history_dir());
     let model_manager = ModelManager::discover(mox_core::default_model_dir());
-    // First run: no models installed and no settings file yet.
-    let first_run = !settings_store.path().exists() && model_manager.installed_bytes() == 0;
+    // First run: onboarding was never completed or dismissed.
+    let first_run = !loaded.config.onboarding_completed;
 
     let mut model = SetupWindowModel {
         audio_source: loaded.config.audio.source,
@@ -96,22 +96,28 @@ fn main() {
         .with_history_store(history)
         .with_first_run_done(!first_run);
 
-    application().run(move |cx: &mut App| {
-        // Keep services alive for the lifetime of the event loop.
-        let _runtime = runtime;
-        let bounds = Bounds::centered(
-            None,
-            size(px(tokens::WINDOW_WIDTH), px(tokens::WINDOW_HEIGHT)),
-            cx,
-        );
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |_window, cx| cx.new(|_| setup),
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+    application()
+        .with_assets(mox_ui::Assets::new())
+        .run(move |cx: &mut App| {
+            // Bundled fonts (Inter, JetBrains Mono) and SVG icons, compiled
+            // into the binary so the dev build and Mox.app render identically.
+            mox_ui::register_fonts(cx);
+            cx.bind_keys([mox_ui::setup_window::toggle_translation_binding()]);
+            // Keep services alive for the lifetime of the event loop.
+            let _runtime = runtime;
+            let bounds = Bounds::centered(
+                None,
+                size(px(tokens::WINDOW_WIDTH), px(tokens::WINDOW_HEIGHT)),
+                cx,
+            );
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |_window, cx| cx.new(|_| setup),
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }

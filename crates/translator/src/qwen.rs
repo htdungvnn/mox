@@ -111,6 +111,26 @@ impl QwenParams {
         self.n_ctx.max(256)
     }
 
+    /// Context parameters for one inference.
+    fn context_params(&self) -> LlamaContextParams {
+        LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(self.context_capacity()))
+            .with_n_threads(self.thread_count())
+            .with_n_threads_batch(self.thread_count())
+            // mox links whisper.cpp's ggml (through `whisper-rs`) and
+            // llama.cpp's ggml (through `llama-cpp-2`) into one binary. The
+            // linker keeps one definition per ggml symbol, but the two copies
+            // disagree on the numeric value of `GGML_OP_FLASH_ATTN_EXT`, so
+            // llama.cpp's flash-attention graph reservation aborts inside
+            // `ggml_flash_attn_ext_set_n_kv_max` (the tensor was tagged by the
+            // other copy). Disabling flash attention keeps llama.cpp on the
+            // plain attention path, whose ops both copies number identically.
+            //
+            // `0` is `LLAMA_FLASH_ATTN_TYPE_DISABLED`; the parameter is the C
+            // enum's `c_int` and `llama-cpp-2` does not re-export the constant.
+            .with_flash_attention_policy(0)
+    }
+
     fn token_budget(&self) -> usize {
         let window = self.context_capacity();
         let reserve = window.saturating_sub(REPLY_TOKEN_RESERVE).max(window / 2);
@@ -266,10 +286,7 @@ impl QwenEngine {
                     "the prompt produced no tokens".to_owned(),
                 ));
             }
-            let context_params = LlamaContextParams::default()
-                .with_n_ctx(NonZeroU32::new(self.params.context_capacity()))
-                .with_n_threads(self.params.thread_count())
-                .with_n_threads_batch(self.params.thread_count());
+            let context_params = self.params.context_params();
             let mut context = model
                 .new_context(backend, context_params)
                 .map_err(|error| TranslationError::Inference(error.to_string()))?;
@@ -548,6 +565,15 @@ pub fn clean_output(raw: &str) -> Result<String, TranslationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_disables_flash_attention() {
+        // See `QwenParams::context_params`: the two linked ggml copies
+        // disagree on `GGML_OP_FLASH_ATTN_EXT`, so flash attention would abort.
+        let params = QwenParams::default().context_params();
+        assert_eq!(params.flash_attention_policy(), 0);
+        assert_eq!(params.n_ctx(), NonZeroU32::new(DEFAULT_CONTEXT_SIZE));
+    }
 
     #[test]
     fn params_default_to_deterministic_decoding() {

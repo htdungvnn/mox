@@ -50,38 +50,6 @@ impl AudioFrameSink for PeakSink {
     }
 }
 
-/// Replays captured audio through the runtime's exact front-end (resample to
-/// 16 kHz, then Silero VAD) and counts speech frames.
-struct VadSink {
-    resampler: mox_platform_macos::LinearResampler,
-    vad: mox_stt::SileroVad,
-    speech_frames: Arc<AtomicU64>,
-    peak_bits: Arc<AtomicU64>,
-}
-
-impl AudioFrameSink for VadSink {
-    fn on_frame(&mut self, frame: AudioFrame) {
-        let samples = if frame.sample_rate() == mox_core::SampleRate::STT_INPUT {
-            frame.samples().to_vec()
-        } else {
-            self.resampler = mox_platform_macos::LinearResampler::new(
-                frame.sample_rate(),
-                mox_core::SampleRate::STT_INPUT,
-            );
-            self.resampler.process(frame.samples())
-        };
-        let peak = samples.iter().fold(0.0f32, |max, s| max.max(s.abs()));
-        raise_peak(&self.peak_bits, peak);
-        match self.vad.process(&samples) {
-            Ok(frames) => {
-                let speech = frames.iter().filter(|f| f.in_speech).count() as u64;
-                self.speech_frames.fetch_add(speech, Ordering::Relaxed);
-            }
-            Err(error) => eprintln!("vad error: {error}"),
-        }
-    }
-}
-
 fn probe(source: AudioSource, wav: &PathBuf) -> f32 {
     let peak = Arc::new(AtomicU64::new(0));
     let sink = Box::new(PeakSink {
@@ -133,7 +101,9 @@ fn runtime_capture_produces_translated_subtitles_when_permitted() {
             std::env::temp_dir().join(format!("mox-probe-history-{}", std::process::id())),
         ));
     runtime.start().expect("session");
-    runtime.start_capture().expect("capture");
+    runtime
+        .start_capture()
+        .expect("capture (the STT helper must be built: cargo build -p mox-stt-helper)");
     let started = std::time::Instant::now();
     let mut player = Command::new("afplay").arg(&wav).spawn().expect("afplay");
     // Latency of the first Final, measured from playback start.
@@ -180,44 +150,4 @@ fn runtime_capture_produces_translated_subtitles_when_permitted() {
     );
     assert!(persisted >= 1, "finalized entries are persisted to history");
     std::fs::remove_dir_all(&history_dir).ok();
-}
-
-#[test]
-fn captured_system_audio_reaches_vad_as_speech() {
-    let Some(wav) = std::env::var_os("MOX_CAPTURE_WAV").map(PathBuf::from) else {
-        eprintln!("skipping: set MOX_CAPTURE_WAV");
-        return;
-    };
-    let speech_frames = Arc::new(AtomicU64::new(0));
-    let peak_bits = Arc::new(AtomicU64::new(0));
-    let sink = Box::new(VadSink {
-        resampler: mox_platform_macos::LinearResampler::new(
-            mox_core::SampleRate::new(48_000),
-            mox_core::SampleRate::STT_INPUT,
-        ),
-        vad: mox_stt::SileroVad::new().expect("vad"),
-        speech_frames: Arc::clone(&speech_frames),
-        peak_bits: Arc::clone(&peak_bits),
-    });
-    let Ok(capture) = start_capture(
-        backend_for(AudioSource::SystemAudio),
-        AudioSource::SystemAudio,
-        None,
-        sink,
-    ) else {
-        eprintln!("system audio capture unavailable");
-        return;
-    };
-    let mut player = Command::new("afplay").arg(&wav).spawn().expect("afplay");
-    player.wait().ok();
-    thread::sleep(Duration::from_millis(800));
-    capture.stop().ok();
-    let speech = speech_frames.load(Ordering::Relaxed);
-    let peak = f32::from_bits(peak_bits.load(Ordering::Relaxed) as u32);
-    eprintln!("vad: peak={peak:.4} speech_frames={speech}");
-    assert!(peak > 0.01, "captured audio is not silent");
-    assert!(
-        speech > 0,
-        "Silero VAD must detect speech in captured speech"
-    );
 }

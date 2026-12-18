@@ -3,17 +3,34 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>mox Subtitle Overlay</title>
+    <title>Mox Captions</title>
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
     <main class="popup">
       <header class="popup-header">
         <span class="popup-dot" aria-hidden="true"></span>
-        <h1>mox Subtitle Overlay</h1>
+        <h1>Mox Captions</h1>
       </header>
 
-      <label class="field">
+      <p id="status" class="status status-error" role="status">Not connected</p>
+
+      <div class="rows" aria-label="Connection">
+        <div class="row">
+          <span>Backend</span>
+          <span id="backend-status">Unknown</span>
+        </div>
+        <div class="row">
+          <span>Extension</span>
+          <span id="auth-status">Not paired</span>
+        </div>
+        <div class="row">
+          <span>Overlay</span>
+          <span id="overlay-status">Off</span>
+        </div>
+      </div>
+
+      <label class="field" id="pairing-field">
         <span>Bridge address</span>
         <input id="bridge-url" type="text" placeholder="ws://127.0.0.1:9420" spellcheck="false" />
       </label>
@@ -21,11 +38,61 @@
       <label class="field">
         <span>Pairing code</span>
         <input id="pairing-code" type="text" placeholder="MOX-XXXX" spellcheck="false" />
+        <span id="code-hint" class="hint"></span>
       </label>
 
       <button id="connect" type="button" class="primary">Connect</button>
-      <p id="status" class="status" role="status">Not connected</p>
+      <button id="retry" type="button" class="secondary" hidden>Retry</button>
+      <button id="disconnect" type="button" class="secondary" hidden>Disconnect</button>
+
+      <div class="toggle-row">
+        <span>Enable subtitles</span>
+        <button
+          id="toggle-enabled"
+          type="button"
+          role="switch"
+          aria-checked="false"
+          aria-label="Enable subtitles"
+          class="switch"
+        >
+          <span class="knob"></span>
+        </button>
+      </div>
+
+      <div class="group" aria-label="Regions">
+        <div class="toggle-row small">
+          <span>Show Instant</span>
+          <button id="toggle-instant" type="button" role="switch" aria-checked="true" aria-label="Show Instant" class="switch small">
+            <span class="knob"></span>
+          </button>
+        </div>
+        <div class="toggle-row small">
+          <span>Show Final</span>
+          <button id="toggle-final" type="button" role="switch" aria-checked="true" aria-label="Show Final" class="switch small">
+            <span class="knob"></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="group" aria-label="Appearance">
+        <label class="slider">
+          <span class="slider-label"><span>Font size</span><span id="val-font-size">16px</span></span>
+          <input id="range-font-size" type="range" min="13" max="22" value="16" />
+        </label>
+        <label class="slider">
+          <span class="slider-label"><span>Background opacity</span><span id="val-opacity">55%</span></span>
+          <input id="range-opacity" type="range" min="0" max="90" value="55" />
+        </label>
+        <label class="slider">
+          <span class="slider-label"><span>Blur intensity</span><span id="val-blur">8px</span></span>
+          <input id="range-blur" type="range" min="0" max="20" value="8" />
+        </label>
+      </div>
+
+      <button id="reset-layout" type="button" class="secondary">Reset layout</button>
+
+      <p id="address-line" class="address">ws://127.0.0.1:9420</p>
     </main>
-    <script src="popup.js"></script>
+    <script type="module" src="popup.js"></script>
   </body>
 </html>

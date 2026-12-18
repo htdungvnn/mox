@@ -31,7 +31,11 @@ if (tests) {
     ...common,
     platform: "node",
     external: ["node:*"],
-    entryPoints: [join(root, "tests/store.test.ts"), join(root, "tests/protocol.test.ts")],
+    entryPoints: [
+      join(root, "tests/store.test.ts"),
+      join(root, "tests/protocol.test.ts"),
+      join(root, "tests/connection.test.ts"),
+    ],
     outdir: join(dist, "tests"),
     outExtension: { ".js": ".test.js" },
   });

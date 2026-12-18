@@ -16,7 +16,7 @@ use mox_local_bridge::{
     protocol::{parse_server_message, ClientHello, ClientToServer, ServerToClient},
     BridgeConfig, BridgeServer, PairingSecret,
 };
-use mox_ui::Runtime;
+use mox_ui::{runtime::SttState, HelperPaths, Runtime};
 use tungstenite::{client::IntoClientRequest, Message, WebSocket};
 
 type Client = WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
@@ -260,6 +260,7 @@ fn settings_apply_to_the_runtime_and_persist() {
             config.audio.source = mox_core::AudioSource::Microphone;
             config.audio.recognition_language = mox_core::RecognitionLanguage::Japanese;
             config.subtitles.font_scale = 1.25;
+            config.translation.instant_enabled = false;
         })
         .expect("update");
     assert_eq!(runtime.capture_source(), mox_core::AudioSource::Microphone);
@@ -271,6 +272,9 @@ fn settings_apply_to_the_runtime_and_persist() {
         .with_settings(store, loaded);
     assert_eq!(reopened.capture_source(), mox_core::AudioSource::Microphone);
     assert_eq!(reopened.config().subtitles.font_scale, 1.25);
+    // Translation toggles persist, and the other one keeps its default.
+    assert!(!reopened.config().translation.instant_enabled);
+    assert!(reopened.config().translation.final_enabled);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -315,6 +319,30 @@ fn input_device_selection_persists_and_missing_devices_are_reported() {
 }
 
 #[test]
+fn pairing_info_is_live_and_regeneration_replaces_the_code() {
+    let mut runtime = Runtime::new().with_bridge_port(0);
+    assert!(runtime.pairing_info().is_none());
+    assert!(runtime.regenerate_pairing_code().is_err());
+
+    runtime.start().expect("start");
+    let before = runtime.pairing_info().expect("pairing info");
+    assert!(before.code.starts_with("MOX-"));
+    assert!(before.expires_in_secs > 0, "the code has a real lifetime");
+    assert!(runtime.bridge_status().expect("bridge").address.is_some());
+
+    let regenerated = runtime.regenerate_pairing_code().expect("regenerate");
+    assert_ne!(regenerated, before.code);
+    assert_eq!(
+        runtime.pairing_code().as_deref(),
+        Some(regenerated.as_str())
+    );
+    let after = runtime.pairing_info().expect("pairing info");
+    assert!(after.expires_in_secs > 0);
+    runtime.stop();
+    assert!(runtime.pairing_info().is_none());
+}
+
+#[test]
 fn sessions_can_be_started_and_stopped_repeatedly() {
     let mut runtime = Runtime::new().with_bridge_port(0);
     let mut ids = Vec::new();
@@ -340,4 +368,131 @@ fn latency_summary_is_available_from_the_runtime() {
     let latency = runtime.latency();
     assert_eq!(latency.final_.summary().count, 0);
     assert_eq!(latency.instant.summary().label(), "no samples yet");
+}
+
+#[test]
+fn runtime_reports_missing_stt_model_instead_of_faking_audio() {
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_model_root("/nonexistent/mox/models");
+    runtime.start().expect("session starts");
+    let error = runtime.start_capture().expect_err("no model installed");
+    assert!(error.to_string().contains("whisper"), "got {error}");
+    assert!(!runtime.stt_running());
+    assert!(!runtime.capture_running());
+    runtime.stop();
+}
+
+#[test]
+fn missing_helper_executable_is_reported_and_mox_stays_up() {
+    let Some(model) = std::env::var_os("MOX_WHISPER_MODEL").map(std::path::PathBuf::from) else {
+        eprintln!("skipping: set MOX_WHISPER_MODEL");
+        return;
+    };
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_stt_model(&model)
+        .with_helper_paths(HelperPaths::default().with_executable("/nonexistent/mox-stt-helper"));
+    runtime.start().expect("session starts");
+    let error = runtime.start_capture().expect_err("helper is missing");
+    assert!(matches!(error, mox_ui::RuntimeError::Stt(_)), "{error}");
+    assert!(error.to_string().contains("not found"), "{error}");
+    assert!(!runtime.stt_running());
+    // The failure is a state, not a crash: the bridge and session live on.
+    assert!(runtime.bridge_status().is_some());
+    runtime.stop();
+}
+
+#[test]
+fn helper_process_starts_transcribes_and_stops_cleanly() {
+    let Some(model) = std::env::var_os("MOX_WHISPER_MODEL").map(std::path::PathBuf::from) else {
+        eprintln!("skipping: set MOX_WHISPER_MODEL");
+        return;
+    };
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_stt_model(&model)
+        .with_recognition_language(None);
+    runtime.start().expect("session");
+    // Capture itself may be unavailable (permissions/headless); the helper
+    // must still be spawned, handshaken, loaded and released.
+    let _ = runtime.start_capture();
+    assert!(runtime.stt_running());
+    assert!(wait_for(
+        || matches!(
+            runtime.stt_state(),
+            SttState::Listening | SttState::Speech | SttState::Transcribing
+        ),
+        Duration::from_secs(10)
+    ));
+    let snapshot = runtime.snapshot();
+    assert!(snapshot.stt_model_loaded);
+    runtime.stop();
+    assert!(!runtime.stt_running());
+    assert!(!runtime.capture_running());
+    assert_eq!(runtime.stt_state(), SttState::Idle);
+    // The helper was released: a second start spawns a fresh one.
+    runtime.start().expect("session again");
+    let _ = runtime.start_capture();
+    runtime.stop();
+}
+
+#[test]
+fn helper_crash_does_not_crash_mox_and_a_restart_is_clean() {
+    let Some(model) = std::env::var_os("MOX_WHISPER_MODEL").map(std::path::PathBuf::from) else {
+        eprintln!("skipping: set MOX_WHISPER_MODEL");
+        return;
+    };
+    let mut runtime = Runtime::new().with_bridge_port(0).with_stt_model(&model);
+    runtime.start().expect("session");
+    runtime.start_speech_only().expect("speech worker");
+    assert!(runtime.stt_running());
+
+    // Kill the helper process out from under the supervisor: a crash must be
+    // contained (Failed state, mox still alive) and never abort the app.
+    let pids = helper_pids();
+    assert!(!pids.is_empty(), "the helper process is running");
+    for pid in &pids {
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pid.to_string())
+            .status();
+    }
+    assert!(
+        wait_for(
+            || matches!(runtime.stt_state(), SttState::Failed | SttState::Idle),
+            Duration::from_secs(10)
+        ),
+        "a dead helper is reported, got {:?}",
+        runtime.stt_state()
+    );
+    // The rest of the app is untouched: the bridge still serves.
+    assert!(runtime.bridge_status().is_some());
+    runtime.stop();
+    assert!(!runtime.stt_running());
+    assert_eq!(runtime.stt_state(), SttState::Idle);
+    // Restart creates a fresh session with a fresh helper.
+    runtime.start().expect("restart");
+    runtime.start_speech_only().expect("speech worker again");
+    runtime.stop();
+}
+
+/// PIDs of `mox-stt-helper` processes owned by this test process.
+fn helper_pids() -> Vec<u32> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+        .expect("ps");
+    let me = std::process::id();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.trim().splitn(2, char::is_whitespace);
+            let pid = parts.next()?.parse::<u32>().ok()?;
+            let command = parts.next()?;
+            // Each helper's socket path embeds the owning main-process pid.
+            (command.contains("mox-stt-helper") && command.contains(&format!("{me}-")))
+                .then_some(pid)
+        })
+        .collect()
 }

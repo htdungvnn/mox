@@ -1,0 +1,26 @@
+[package]
+name = "mox-stt-helper"
+description = "STT helper process for mox: Silero VAD + whisper.cpp behind local IPC."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "mox-stt-helper"
+path = "src/main.rs"
+
+[dependencies]
+mox-core.workspace = true
+mox-stt.workspace = true
+mox-stt-ipc.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+mox-local-bridge.workspace = true
+serde_json.workspace = true
+tungstenite.workspace = true
+
+[lints]
+workspace = true

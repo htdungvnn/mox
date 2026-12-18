@@ -1,17 +1,17 @@
-//! Long-session soak: repeated real speech segments through the full worker
-//! (VAD -> whisper -> Qwen -> bridge) while watching RSS and dropped audio.
+//! Long-session soak of the helper's recognition stack: repeated real speech
+//! segments through Silero VAD -> SpeechStream -> whisper.cpp while watching
+//! RSS.
 //!
 //! Environment dependent and therefore gated:
 //!
 //! - `MOX_WHISPER_MODEL` points at a ggml whisper model.
-//! - `MOX_QWEN_MODEL` points at a Qwen GGUF.
 //! - `MOX_SPEECH_WAV` points at a 16 kHz mono WAV with speech.
 //! - `MOX_SOAK_ROUNDS` (optional) repetitions, default 20 (~2 min of audio).
 //!
 //! Without the models the test is skipped (it still passes, and says so).
 //! Stability numbers are printed, never asserted as exact values: the only
-//! hard assertions are that RSS does not grow without bound and that no
-//! subtitle delivery fails.
+//! hard assertions are that RSS does not grow without bound and that real
+//! speech keeps producing segments.
 
 use std::{
     fs,
@@ -19,9 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use mox_core::{ids::SessionId, pipeline::SpeechStream, AudioFrame, SampleRate};
+use mox_core::{pipeline::SpeechStream, AudioFrame, SampleRate};
 use mox_stt::{SileroVad, WhisperEngine};
-use mox_translator::{QwenEngine, ServiceConfig, SubtitleService};
 
 fn read_wav(path: &std::path::Path) -> Vec<f32> {
     let bytes = fs::read(path).expect("read wav");
@@ -51,12 +50,10 @@ fn env_path(name: &str) -> Option<PathBuf> {
 
 #[test]
 fn repeated_speech_segments_do_not_leak() {
-    let (Some(whisper_path), Some(qwen_path), Some(wav)) = (
-        env_path("MOX_WHISPER_MODEL"),
-        env_path("MOX_QWEN_MODEL"),
-        env_path("MOX_SPEECH_WAV"),
-    ) else {
-        eprintln!("skipping: set MOX_WHISPER_MODEL, MOX_QWEN_MODEL and MOX_SPEECH_WAV");
+    let (Some(whisper_path), Some(wav)) =
+        (env_path("MOX_WHISPER_MODEL"), env_path("MOX_SPEECH_WAV"))
+    else {
+        eprintln!("skipping: set MOX_WHISPER_MODEL and MOX_SPEECH_WAV");
         return;
     };
     let rounds: usize = std::env::var("MOX_SOAK_ROUNDS")
@@ -66,18 +63,13 @@ fn repeated_speech_segments_do_not_leak() {
 
     let mut whisper = WhisperEngine::new();
     whisper.load_model(&whisper_path).expect("whisper model");
-    let mut engine = QwenEngine::new();
-    engine.load_model(&qwen_path).expect("qwen model");
-    let mut service =
-        SubtitleService::new(engine, SessionId::new("soak"), ServiceConfig::default());
     let mut vad = SileroVad::new().expect("vad");
     let samples = read_wav(&wav);
 
     let baseline = resident_bytes();
     let started = Instant::now();
     let mut segments = 0u64;
-    let mut finals = 0u64;
-    let mut failures = 0u64;
+    let mut transcripts = 0u64;
     let mut worst_rss = baseline;
 
     for round in 0..rounds {
@@ -102,25 +94,13 @@ fn repeated_speech_segments_do_not_leak() {
                 .transcribe(&update.audio, None)
                 .map(|result| result.text)
                 .unwrap_or_default();
-            if transcript.trim().is_empty() {
-                continue;
+            if !transcript.trim().is_empty() {
+                transcripts += 1;
             }
-            let before = service.stats().failed;
-            service.submit(
-                mox_core::ids::SegmentId::new(segments),
-                mox_core::translation::TranslationPurpose::Final,
-                update.speech_start,
-                update.speech_end,
-                None,
-                transcript,
-            );
-            let events = service.drain(&mut |_| true);
-            failures += service.stats().failed - before;
-            finals += events.len() as u64;
         }
         worst_rss = worst_rss.max(resident_bytes());
         eprintln!(
-            "soak round {}/{rounds}: segments={segments} finals={finals} failures={failures} rss={} MiB elapsed={:.1}s",
+            "soak round {}/{rounds}: segments={segments} transcripts={transcripts} rss={} MiB elapsed={:.1}s",
             round + 1,
             worst_rss / (1024 * 1024),
             started.elapsed().as_secs_f64()
@@ -129,7 +109,7 @@ fn repeated_speech_segments_do_not_leak() {
 
     let growth = worst_rss.saturating_sub(baseline);
     eprintln!(
-        "soak summary: rounds={rounds} segments={segments} finals={finals} failures={failures} \
+        "soak summary: rounds={rounds} segments={segments} transcripts={transcripts} \
          baseline={} MiB peak={} MiB growth={} MiB elapsed={:.1}s",
         baseline / (1024 * 1024),
         worst_rss / (1024 * 1024),
@@ -138,7 +118,7 @@ fn repeated_speech_segments_do_not_leak() {
     );
 
     // Every round recycles VAD/stream/model contexts; a leak would show up as
-    // steady growth. 512 MiB headroom over the loaded models is a loose bound
+    // steady growth. 512 MiB headroom over the loaded model is a loose bound
     // that still catches unbounded growth across rounds.
     assert!(
         growth < 512 * 1024 * 1024,

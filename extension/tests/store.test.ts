@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { SubtitleStore, formatClock } from "../src/shared/store.js";
+import {
+  SubtitleStore,
+  defaultPreferences,
+  formatClock,
+  sanitizePreferences,
+} from "../src/shared/store.js";
 import type { SubtitleEvent } from "../src/shared/protocol.js";
 
 function event(overrides: Partial<SubtitleEvent> = {}): SubtitleEvent {
@@ -99,4 +104,42 @@ test("formatClock renders mm:ss and hh:mm:ss", () => {
   assert.equal(formatClock(84_000), "01:24");
   assert.equal(formatClock(3_725_000), "01:02:05");
   assert.equal(formatClock(-5), "00:00");
+});
+
+test("overlay is off by default and never auto-enables", () => {
+  const prefs = defaultPreferences();
+  assert.equal(prefs.enabled, false);
+  assert.equal(prefs.instant_visible, true);
+  assert.equal(prefs.final_visible, true);
+  assert.equal(prefs.instant_box, null);
+  assert.equal(prefs.final_box, null);
+  // Anything missing or malformed still defaults to off.
+  assert.equal(sanitizePreferences(undefined).enabled, false);
+  assert.equal(sanitizePreferences({ enabled: "yes" }).enabled, false);
+});
+
+test("appearance values are clamped to the supported ranges", () => {
+  const prefs = sanitizePreferences({
+    enabled: true,
+    font_size: 99,
+    background_opacity: -4,
+    blur: 7.6,
+  });
+  assert.equal(prefs.enabled, true);
+  assert.equal(prefs.font_size, 22);
+  assert.equal(prefs.background_opacity, 0);
+  assert.equal(prefs.blur, 8);
+  const low = sanitizePreferences({ font_size: 1, background_opacity: 400, blur: 99 });
+  assert.equal(low.font_size, 13);
+  assert.equal(low.background_opacity, 90);
+  assert.equal(low.blur, 20);
+});
+
+test("region boxes are sanitized: invalid dropped, negatives floored", () => {
+  assert.equal(sanitizePreferences({ instant_box: { x: "1" } }).instant_box, null);
+  assert.deepEqual(
+    sanitizePreferences({ final_box: { x: -10, y: 4, width: 200, height: 80 } }).final_box,
+    { x: 0, y: 4, width: 200, height: 80 },
+  );
+  assert.equal(sanitizePreferences({ final_box: { x: Infinity, y: 0, width: 1, height: 1 } }).final_box, null);
 });

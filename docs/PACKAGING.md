@@ -18,12 +18,47 @@ symlink. It prints the DMG's SHA-256.
 ```
 Mox.app/Contents/
   Info.plist          bundle id dev.mox.app, version from the workspace Cargo.toml
-  MacOS/mox           native executable
+  MacOS/mox           native executable (GPUI UI, capture, translation via llama.cpp)
+  MacOS/mox-stt-helper  speech recognition helper (Silero VAD + whisper.cpp)
   Resources/AppIcon.icns
 ```
 
 `Info.plist` declares the microphone and screen-recording usage strings so
 macOS can prompt with a Mox-branded explanation.
+
+### Why the helper is a separate executable
+
+whisper.cpp and llama.cpp each statically link their own copy of `ggml`, and
+the two copies disagree on enum values (a verified `GGML_OP_FLASH_ATTN_EXT`
+mismatch of 73 vs 74 caused a `ggml_abort()` SIGABRT). The two inference
+engines therefore live in separate processes:
+
+| Binary | Native inference linked | Must never contain |
+| --- | --- | --- |
+| `mox` | llama.cpp / Qwen translation | whisper.cpp or its ggml |
+| `mox-stt-helper` | whisper.cpp + Silero VAD | llama.cpp or its ggml |
+
+They talk over a private Unix domain socket
+(`~/Library/Application Support/mox/ipc/...`, directory `0700`, socket
+`0600`) with a versioned, length-bounded binary protocol. The helper is
+authenticated with a random per-session token passed as an inherited
+argument, never written to disk.
+
+The helper ships next to the main executable (`Contents/MacOS/`); the
+supervisor resolves it from `current_exe`, so the packaged app never needs
+the source repository. `scripts/bundle-macos.sh` copies it and signs it
+**before** signing the outer bundle.
+
+### Verifying the isolation
+
+After a release build:
+
+```sh
+nm target/release/mox | grep -c whisper_            # 0
+nm target/release/mox | grep -c llama_              # > 0
+nm target/release/mox-stt-helper | grep -c whisper_ # > 0
+nm target/release/mox-stt-helper | grep -c llama_   # 0
+```
 
 ## Signing
 

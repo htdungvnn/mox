@@ -30,13 +30,18 @@ EXECUTABLE="mox"
 
 [ -f "$ICNS" ] || { echo "missing $ICNS; run scripts/generate-icons.sh" >&2; exit 1; }
 
-echo "building mox ($PROFILE)..."
-cargo build -p mox-app ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"}
+echo "building mox and the STT helper ($PROFILE)..."
+cargo build -p mox-app -p mox-stt-helper ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"}
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$BIN_DIR/$EXECUTABLE" "$APP/Contents/MacOS/$EXECUTABLE"
+# The STT helper is a separate process so whisper.cpp's ggml never shares a
+# binary with llama.cpp's ggml (see docs/SPEC.md). It must ship next to the
+# main executable: the supervisor resolves it from `current_exe`.
+cp "$BIN_DIR/mox-stt-helper" "$APP/Contents/MacOS/mox-stt-helper"
+chmod 755 "$APP/Contents/MacOS/$EXECUTABLE" "$APP/Contents/MacOS/mox-stt-helper"
 cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -82,13 +87,20 @@ PLIST
 #   certificate to be installed in the login keychain.
 # - otherwise: ad-hoc signature so macOS treats the bundle as a single
 #   identity for microphone/screen-recording permission prompts.
+#
+# The nested helper executable is signed FIRST, then the bundle: codesign
+# seals a bundle over its contents, so signing the outer bundle before the
+# helper would invalidate the signature.
 if [ -n "${MOX_CODESIGN_IDENTITY:-}" ]; then
     echo "signing with $MOX_CODESIGN_IDENTITY..."
+    codesign --force --options runtime --timestamp \
+        --sign "$MOX_CODESIGN_IDENTITY" "$APP/Contents/MacOS/mox-stt-helper"
     codesign --force --options runtime --timestamp \
         --sign "$MOX_CODESIGN_IDENTITY" "$APP"
     codesign --verify --strict --verbose=2 "$APP"
 else
-    codesign --force --deep --sign - "$APP" 2>/dev/null || echo "warning: ad-hoc codesign failed; bundle is unsigned"
+    codesign --force --sign - "$APP/Contents/MacOS/mox-stt-helper" 2>/dev/null || echo "warning: ad-hoc codesign of the helper failed"
+    codesign --force --sign - "$APP" 2>/dev/null || echo "warning: ad-hoc codesign failed; bundle is unsigned"
 fi
 
 echo "created $APP"

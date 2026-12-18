@@ -7,6 +7,8 @@
   --blue: #3b82f6;
   --on-blue: #001a42;
   --emerald: #10b981;
+  --amber: #f59e0b;
+  --red: #ef4444;
   color-scheme: dark;
 }
 
@@ -17,6 +19,12 @@ body {
   color: var(--text);
   font-family: Inter, system-ui, sans-serif;
   font-size: 13px;
+}
+
+/* Class rules like `.field { display: flex }` otherwise beat the UA's
+   `[hidden] { display: none }`. */
+[hidden] {
+  display: none !important;
 }
 
 .popup {
@@ -88,4 +96,168 @@ button.primary:hover {
   font-family: "JetBrains Mono", ui-monospace, monospace;
   font-size: 11px;
   color: var(--muted);
+}
+
+.status-connected {
+  color: var(--emerald);
+}
+
+.status-pending {
+  color: var(--amber);
+}
+
+.status-error {
+  color: var(--red);
+}
+
+.status-idle {
+  color: var(--muted);
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.address {
+  margin: 0;
+  color: var(--muted);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 10px;
+  word-break: break-all;
+}
+
+button.secondary {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+button.secondary:hover {
+  border-color: var(--blue);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ---------- Subtitle controls ---------- */
+
+.rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.rows .row {
+  display: flex;
+  justify-content: space-between;
+}
+
+.rows .row span:last-child {
+  color: var(--text);
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.toggle-row.small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.switch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border: none;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.2);
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  transition: background 150ms ease;
+}
+
+.switch .knob {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #fff;
+  transition: transform 150ms ease;
+}
+
+.switch[aria-checked="true"] {
+  background: #fff;
+}
+
+.switch[aria-checked="true"] .knob {
+  background: #000;
+  transform: translateX(16px);
+}
+
+.switch.small {
+  width: 32px;
+  height: 16px;
+}
+
+.switch.small .knob {
+  width: 12px;
+  height: 12px;
+}
+
+.switch.small[aria-checked="true"] .knob {
+  transform: translateX(16px);
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.slider {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.slider-label {
+  display: flex;
+  justify-content: space-between;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.slider-label span:last-child {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.slider input[type="range"] {
+  width: 100%;
+  accent-color: #fff;
+  cursor: pointer;
 }

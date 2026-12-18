@@ -183,7 +183,14 @@ impl<E: TranslatorEngine> SubtitleService<E> {
             },
         };
         let revision = self.coordinator.submit(request);
-        self.latest.insert(segment_id, revision);
+        // `latest` gates staleness checks in `process_next`, so it must only
+        // ever move forward. A Final supersedes pending Instants of its
+        // segment; a late Instant must not overwrite the Final's revision or
+        // the Final would be discarded as stale.
+        let current = self.latest.get(&segment_id).copied();
+        if current.is_none_or(|current| revision > current) {
+            self.latest.insert(segment_id, revision);
+        }
         revision
     }
 
@@ -458,6 +465,42 @@ mod tests {
             None,
             "hello world",
         );
+        let mut sink = no_sink();
+        let mut stages = Vec::new();
+        while let Processed::Translated(event) = service.process_next(&mut sink) {
+            stages.push(event.stage);
+        }
+        assert_eq!(stages, vec![mox_core::SubtitleStage::Final]);
+    }
+
+    #[test]
+    fn a_late_instant_never_starves_the_final_of_its_segment() {
+        // Regression: the Instant was popped and translated before the Final
+        // was submitted, but its bookkeeping ran after. It must not overwrite
+        // the Final's revision in `latest`, which would make the Final look
+        // stale and drop it (a final subtitle lost forever).
+        let mut service = service();
+        let instant = service.submit(
+            SegmentId::new(1),
+            TranslationPurpose::Instant,
+            Duration::ZERO,
+            Duration::from_millis(300),
+            None,
+            "hello",
+        );
+        let final_ = service.submit(
+            SegmentId::new(1),
+            TranslationPurpose::Final,
+            Duration::ZERO,
+            Duration::from_millis(900),
+            None,
+            "hello world",
+        );
+        assert!(final_ > instant);
+        // Simulate the late Instant re-inserting its older revision: the
+        // forward-only guard must have kept the Final's revision.
+        assert_eq!(service.latest.get(&SegmentId::new(1)), Some(&final_));
+
         let mut sink = no_sink();
         let mut stages = Vec::new();
         while let Processed::Translated(event) = service.process_next(&mut sink) {

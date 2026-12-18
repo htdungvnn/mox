@@ -1654,7 +1654,9 @@ Acceptance:
 - Timestamps are preserved.
 - UI remains responsive.
 
-Status: implemented. Silero VAD (`silero` ONNX Runtime binding), whisper.cpp (`whisper-rs`) with language detection and partial/final transcription, VAD-driven speech segmentation with bounded buffering, and a worker-thread pipeline feeding the local bridge are in place. Real-speech verification requires a ggml model and a speech WAV; see `crates/ui/tests/stt_integration.rs` (`MOX_WHISPER_MODEL`, `MOX_SPEECH_WAV`).
+Status: implemented. Silero VAD (`silero` ONNX Runtime binding), whisper.cpp (`whisper-rs`) with language detection and partial/final transcription, VAD-driven speech segmentation with bounded buffering, and a worker-thread pipeline feeding the local bridge are in place.
+
+whisper.cpp runs in a separate **STT helper process** (`mox-stt-helper`, crate `crates/stt-helper`) so its bundled `ggml` never shares a binary with llama.cpp's copy (a verified `GGML_OP_FLASH_ATTN_EXT` enum mismatch caused a SIGABRT). The main process keeps capture, the bridge, the UI and Qwen translation, and talks to the helper over a private Unix domain socket with a versioned binary protocol (crate `crates/stt-ipc`). Real-speech verification requires a ggml model and a speech WAV; see `crates/stt-helper/tests/stt_integration.rs` and `crates/stt-helper/tests/helper_process.rs` (`MOX_WHISPER_MODEL`, `MOX_SPEECH_WAV`).
 
 ## Phase 4: Translation
 

@@ -110,6 +110,8 @@ pub struct AppConfig {
     pub translation: TranslationConfig,
     pub browser: BrowserConnectionConfig,
     pub subtitles: SubtitleAppearance,
+    /// First-run onboarding has been completed or dismissed.
+    pub onboarding_completed: bool,
 }
 
 #[cfg(test)]

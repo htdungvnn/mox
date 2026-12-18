@@ -1,6 +1,9 @@
 //! The GPUI Setup & Control window root view.
 
-use gpui::{div, prelude::*, px, Context, Div, FontWeight, IntoElement, Render, Stateful, Window};
+use gpui::{
+    div, prelude::*, px, Context, Div, FontWeight, InteractiveElement, IntoElement, Render,
+    Stateful, Window,
+};
 use mox_core::{
     models::ModelRole,
     session::{BrowserConnectionStatus, EngineStatus},
@@ -8,8 +11,9 @@ use mox_core::{
 };
 
 use crate::{
+    assets::Icon,
     components::{
-        activity_meter, card, danger_button, divider, footer_action, mono, primary_button,
+        activity_meter, card, danger_button, divider, footer_action, icon, mono, primary_button,
         secondary_button, section_label, status_pill, surface, tag,
     },
     models::{JobState, ModelManager},
@@ -25,6 +29,13 @@ pub enum Overlay {
     Settings,
     History,
     FirstRun,
+}
+
+gpui::actions!(mox, [ToggleTranslation]);
+
+/// Key binding for the Start / Stop shortcut shown on the primary button.
+pub fn toggle_translation_binding() -> gpui::KeyBinding {
+    gpui::KeyBinding::new("cmd-shift-s", ToggleTranslation, None)
 }
 
 /// Presentation state consumed by the Setup & Control window.
@@ -109,6 +120,19 @@ pub struct SetupWindow {
     first_run_done: bool,
     /// True while a repaint timer is scheduled (downloads, pairing, speech).
     ticking: bool,
+    /// Seconds left before the pairing code expires, from the bridge.
+    pairing_expires_in: Option<u64>,
+    /// Which connection value most recently showed "Copied!" feedback.
+    copied: Option<CopiedValue>,
+    /// Deadline for clearing the "Copied!" feedback.
+    copied_until: Option<std::time::Instant>,
+}
+
+/// Connection values that can be copied to the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopiedValue {
+    Address,
+    PairingCode,
 }
 
 impl SetupWindow {
@@ -124,6 +148,9 @@ impl SetupWindow {
             input_devices: Vec::new(),
             first_run_done: false,
             ticking: false,
+            pairing_expires_in: None,
+            copied: None,
+            copied_until: None,
         }
     }
 
@@ -161,6 +188,56 @@ impl SetupWindow {
         self
     }
 
+    /// Close onboarding permanently: hides the modal and persists completion
+    /// so it never reopens, even after a restart.
+    fn complete_onboarding(&mut self) {
+        self.first_run_done = true;
+        self.overlay = Overlay::None;
+        if let Err(error) = self
+            .runtime
+            .update_config(|config| config.onboarding_completed = true)
+        {
+            self.model.error = Some(error.to_string());
+        }
+    }
+
+    /// Dismiss the current overlay. Onboarding dismissals are persisted;
+    /// other overlays just close.
+    fn dismiss_overlay(&mut self) {
+        if self.overlay == Overlay::FirstRun {
+            self.complete_onboarding();
+        } else {
+            self.overlay = Overlay::None;
+        }
+    }
+
+    /// True when the pairing code is present and has not expired.
+    fn pairing_valid(&self) -> bool {
+        self.model.pairing_code.is_some() && self.pairing_expires_in.is_none_or(|secs| secs > 0)
+    }
+
+    /// Copy `value` to the clipboard and show "Copied!" briefly.
+    fn copy_value(&mut self, which: CopiedValue, value: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(value));
+        self.copied = Some(which);
+        self.copied_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
+        cx.notify();
+    }
+
+    /// Replace the pairing code with a fresh one from the bridge.
+    fn regenerate_pairing(&mut self, cx: &mut Context<Self>) {
+        match self.runtime.regenerate_pairing_code() {
+            Ok(code) => {
+                self.model.pairing_code = Some(code);
+                self.model.error = None;
+            }
+            Err(error) => self.model.error = Some(error.to_string()),
+        }
+        self.sync_from_runtime();
+        cx.notify();
+    }
+
     /// Sync presentation state from the runtime's current snapshot.
     fn sync_from_runtime(&mut self) {
         let snapshot = self.runtime.snapshot();
@@ -171,6 +248,9 @@ impl SetupWindow {
         self.model.audio_level = snapshot.audio_level;
         self.model.pairing_code = snapshot.pairing_code;
         self.model.bridge_address = snapshot.bridge_address;
+        // Pairing lifetime comes straight from the bridge, so the countdown
+        // and the server's own expiry check can never disagree.
+        self.pairing_expires_in = self.runtime.pairing_info().map(|info| info.expires_in_secs);
         self.model.audio_source = snapshot.capture_source;
         // Keep an error raised by a UI action visible until the next start.
         if snapshot.last_error.is_some() {
@@ -273,7 +353,13 @@ impl SetupWindow {
             BrowserConnectionStatus::Pairing | BrowserConnectionStatus::Reconnecting
         );
         let speaking = matches!(self.model.stt, SttState::Speech | SttState::Transcribing);
-        downloading || pairing || speaking
+        // Keep repainting while a pairing countdown or "Copied!" feedback is
+        // visible so both stay accurate without user input.
+        let countdown = self.pairing_expires_in.is_some_and(|secs| secs > 0);
+        let copied = self
+            .copied_until
+            .is_some_and(|deadline| std::time::Instant::now() < deadline);
+        downloading || pairing || speaking || countdown || copied
     }
 
     /// Schedule one repaint after `delay`, at most one timer at a time.
@@ -355,19 +441,13 @@ impl SetupWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(surface(tokens::ACCENT_BLUE))
-                            .child("◧"),
-                    )
+                    .child(icon(Icon::Subtitles, 15.0, tokens::ACCENT_BLUE))
                     .child(
                         div()
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(surface(tokens::TEXT_PRIMARY))
-                            .child("SubFlow"),
+                            .child("Mox"),
                     ),
             )
             .child(
@@ -398,15 +478,46 @@ impl SetupWindow {
                                 this.overlay = Overlay::Settings;
                                 cx.notify();
                             }))
-                            .child("⚙"),
+                            .child(icon(Icon::Settings, 15.0, tokens::TEXT_MUTED)),
                     ),
             )
     }
 
     fn audio_card(&self, cx: &mut Context<Self>) -> Div {
-        let permission = mono("Permission pending", tokens::TEXT_MUTED);
+        // Permission comes from the real backend probe, never a fixed label.
+        let availability = self.runtime.capture_availability();
+        let permission = if availability.is_available() {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .w_1p5()
+                        .h_1p5()
+                        .rounded_full()
+                        .bg(surface(tokens::ACTIVE_EMERALD)),
+                )
+                .child(mono("Permission Granted", tokens::ON_ACTIVE_EMERALD_TINT))
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .w_1p5()
+                        .h_1p5()
+                        .rounded_full()
+                        .bg(surface(tokens::WARNING_AMBER)),
+                )
+                .child(mono(
+                    format!("Permission: {}", availability.describe()),
+                    tokens::ON_WARNING_AMBER_TINT,
+                ))
+        };
 
-        let source_row = |source: AudioSource, current: AudioSource, cx: &mut Context<Self>| {
+        let source_option = |source: AudioSource, current: AudioSource, cx: &mut Context<Self>| {
             let selected = source == current;
             div()
                 .id(source.label())
@@ -434,6 +545,7 @@ impl SetupWindow {
                     tokens::TEXT_MUTED
                 }))
                 .cursor_pointer()
+                .hover(|style| style.bg(surface(tokens::CARD_HOVER)))
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     this.model.audio_source = source;
                     // Persist the choice; a capture error is reported, not hidden.
@@ -445,8 +557,22 @@ impl SetupWindow {
                     }
                     cx.notify();
                 }))
+                .child(icon(
+                    if source == AudioSource::SystemAudio {
+                        Icon::Speaker
+                    } else {
+                        Icon::Mic
+                    },
+                    14.0,
+                    tokens::TEXT_MUTED,
+                ))
                 .child(source.label())
         };
+
+        let device_label = self
+            .runtime
+            .selected_input_device_label()
+            .unwrap_or_else(|| "System default input".to_owned());
 
         card()
             .child(
@@ -460,24 +586,67 @@ impl SetupWindow {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(source_row(
-                                AudioSource::SystemAudio,
-                                self.model.audio_source,
-                                cx,
-                            ))
-                            .child(source_row(
-                                AudioSource::Microphone,
-                                self.model.audio_source,
-                                cx,
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .p_1()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(surface(tokens::BORDER))
+                                    .bg(surface(tokens::BG))
+                                    .child(source_option(
+                                        AudioSource::SystemAudio,
+                                        self.model.audio_source,
+                                        cx,
+                                    ))
+                                    .child(source_option(
+                                        AudioSource::Microphone,
+                                        self.model.audio_source,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("mox-input-device-selector")
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(surface(tokens::BG))
+                                    .border_1()
+                                    .border_color(surface(tokens::BORDER))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(surface(tokens::CARD_HOVER)))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.runtime.refresh_input_devices();
+                                        this.sync_from_runtime();
+                                        this.overlay = Overlay::Settings;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Speaker, 14.0, tokens::TEXT_MUTED))
+                                    .child(mono(
+                                        device_label,
+                                        if self.runtime.unavailable_input_device().is_some() {
+                                            tokens::ERROR_RED
+                                        } else {
+                                            tokens::TEXT_PRIMARY
+                                        },
+                                    )),
+                            ),
                     )
                     .child(activity_meter(self.model.audio_level)),
             )
@@ -487,36 +656,18 @@ impl SetupWindow {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(mono(
-                                self.runtime
-                                    .selected_input_device_label()
-                                    .unwrap_or_else(|| "Default input device".to_owned()),
-                                if self.runtime.unavailable_input_device().is_some() {
-                                    tokens::ERROR_RED
-                                } else {
-                                    tokens::TEXT_MUTED
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .id("mox-input-device-picker")
-                                    .text_size(px(13.0))
-                                    .text_color(surface(tokens::TEXT_MUTED))
-                                    .cursor_pointer()
-                                    .hover(|style| style.text_color(surface(tokens::TEXT_PRIMARY)))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.runtime.refresh_input_devices();
-                                        this.sync_from_runtime();
-                                        cx.notify();
-                                    }))
-                                    .child("⟳"),
-                            ),
-                    )
+                    .child(mono(
+                        if self.model.vad_active {
+                            "Speech detected · VAD active"
+                        } else {
+                            "Listening for speech · VAD idle"
+                        },
+                        if self.model.vad_active {
+                            tokens::ON_ACTIVE_EMERALD_TINT
+                        } else {
+                            tokens::TEXT_MUTED
+                        },
+                    ))
                     .child(tag(
                         self.model.stt.label(),
                         if self.model.vad_active {
@@ -544,7 +695,7 @@ impl SetupWindow {
             .clone()
             .unwrap_or_else(|| "No model selected".to_owned());
         div()
-            .id("mox-model-row")
+            .id(format!("mox-model-row-{label}"))
             .flex()
             .items_center()
             .justify_between()
@@ -603,6 +754,7 @@ impl SetupWindow {
                     })
                     .child(
                         div()
+                            .id(format!("mox-model-change-{label}"))
                             .px_2()
                             .py_0p5()
                             .rounded_sm()
@@ -611,6 +763,12 @@ impl SetupWindow {
                             .border_color(surface(tokens::BORDER))
                             .text_size(px(11.0))
                             .text_color(surface(tokens::TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(surface(tokens::CARD_HOVER)))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.overlay = Overlay::ModelManager;
+                                cx.notify();
+                            }))
                             .child("Change"),
                     ),
             )
@@ -679,7 +837,7 @@ impl SetupWindow {
         };
 
         div()
-            .id(label)
+            .id(format!("mox-toggle-{label}"))
             .flex()
             .flex_col()
             .gap_1()
@@ -690,11 +848,23 @@ impl SetupWindow {
             .border_color(surface(tokens::BORDER))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _window, cx| {
-                match which {
+                // Flip the visible state, then push it to the runtime so the
+                // pipeline honors it and the choice persists.
+                let (instant, final_) = match which {
                     InstantOrFinal::Instant => {
-                        this.model.instant_enabled = !this.model.instant_enabled
+                        this.model.instant_enabled = !this.model.instant_enabled;
+                        (this.model.instant_enabled, this.model.final_enabled)
                     }
-                    InstantOrFinal::Final => this.model.final_enabled = !this.model.final_enabled,
+                    InstantOrFinal::Final => {
+                        this.model.final_enabled = !this.model.final_enabled;
+                        (this.model.instant_enabled, this.model.final_enabled)
+                    }
+                };
+                if let Err(error) = this.runtime.update_config(|config| {
+                    config.translation.instant_enabled = instant;
+                    config.translation.final_enabled = final_;
+                }) {
+                    this.model.error = Some(error.to_string());
                 }
                 cx.notify();
             }))
@@ -786,6 +956,140 @@ impl SetupWindow {
             )
     }
 
+    /// Connection details the user copies into the Chrome extension.
+    ///
+    /// Every value is read from the running bridge; nothing is invented.
+    fn connection_card(&self, cx: &mut Context<Self>) -> Div {
+        let bridge = self.runtime.bridge_status();
+        let running = bridge.as_ref().is_some_and(|status| status.listening);
+        let (service_tint, service_on, service_label) = if running {
+            (
+                tokens::ACTIVE_EMERALD_TINT,
+                tokens::ON_ACTIVE_EMERALD_TINT,
+                "Listening",
+            )
+        } else if self.model.engine == EngineStatus::Failed {
+            (tokens::ERROR_RED_TINT, tokens::ON_ERROR_RED_TINT, "Error")
+        } else {
+            (tokens::BG, tokens::TEXT_MUTED, "Stopped")
+        };
+
+        let address = self.model.bridge_address.clone();
+        let address_available = running && !address.is_empty();
+        let pairing = self.model.pairing_code.clone();
+        let expires = self.pairing_expires_in;
+        let pairing_available = self.pairing_valid();
+
+        let expiration: (String, u32) = match (pairing.as_ref(), expires) {
+            (Some(_), Some(0)) => ("Expired · regenerate".to_owned(), tokens::ERROR_RED),
+            (Some(_), Some(secs)) => (
+                format!("Expires in {:02}:{:02}", secs / 60, secs % 60),
+                tokens::TEXT_MUTED,
+            ),
+            (Some(_), None) => ("No expiry reported".to_owned(), tokens::TEXT_MUTED),
+            (None, _) => (
+                "Start Translation to begin pairing".to_owned(),
+                tokens::TEXT_MUTED,
+            ),
+        };
+
+        // One label + value + Copy row; Copy is disabled when unavailable.
+        let row = |id: &'static str,
+                   label: &'static str,
+                   value: Option<String>,
+                   enabled: bool,
+                   which: CopiedValue,
+                   cx: &mut Context<Self>| {
+            let copied = self.copied == Some(which)
+                && self
+                    .copied_until
+                    .is_some_and(|deadline| std::time::Instant::now() < deadline);
+            let display = value.clone().unwrap_or_else(|| "Unavailable".to_owned());
+            let copy = footer_action(
+                format!("connection-copy-{id}"),
+                if copied { "Copied!" } else { "Copy" },
+            );
+            let copy = if enabled {
+                let to_copy = value.unwrap_or_default();
+                copy.on_click(cx.listener(move |this, _, _, cx| {
+                    this.copy_value(which, to_copy.clone(), cx);
+                }))
+            } else {
+                copy.text_color(surface(tokens::BORDER))
+            };
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_sm()
+                .bg(surface(tokens::BG))
+                .border_1()
+                .border_color(surface(tokens::BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(section_label(label))
+                        .child(mono(
+                            display,
+                            if enabled {
+                                tokens::TEXT_PRIMARY
+                            } else {
+                                tokens::TEXT_MUTED
+                            },
+                        )),
+                )
+                .child(copy)
+        };
+
+        card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(surface(tokens::BORDER))
+                    .pb_2()
+                    .child(section_label("Browser Extension Connection"))
+                    .child(tag(service_label, service_tint, service_on)),
+            )
+            .child(row(
+                "address",
+                "Bridge Address",
+                Some(address),
+                address_available,
+                CopiedValue::Address,
+                cx,
+            ))
+            .child(row(
+                "pairing",
+                "Pairing Code",
+                pairing,
+                pairing_available,
+                CopiedValue::PairingCode,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(mono(expiration.0.clone(), expiration.1))
+                    .child(
+                        secondary_button("connection-regenerate", "Regenerate Pairing Code")
+                            .on_click(cx.listener(|this, _, _, cx| this.regenerate_pairing(cx))),
+                    ),
+            )
+    }
+
     fn action_area(&self, cx: &mut Context<Self>) -> Div {
         let mut area = div().flex().flex_col().items_center().gap_1();
 
@@ -818,23 +1122,47 @@ impl SetupWindow {
                         .flex()
                         .gap_2()
                         .w_full()
-                        .child(div().flex_1().child(
-                            secondary_button(if paused { "Resume" } else { "Pause" }).on_click(
-                                cx.listener(|this, _, _window, cx| {
-                                    this.pause_or_resume();
-                                    cx.notify();
-                                }),
-                            ),
-                        ))
                         .child(
-                            div()
-                                .flex_1()
-                                .child(danger_button("Stop Translation").on_click(cx.listener(
+                            div().flex_1().child(
+                                secondary_button(
+                                    "action-pause",
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(icon(
+                                            if paused { Icon::Play } else { Icon::Pause },
+                                            14.0,
+                                            tokens::ACTIVE_EMERALD,
+                                        ))
+                                        .child(if paused { "Resume" } else { "Pause" }),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.pause_or_resume();
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                        )
+                        .child(
+                            div().flex_1().child(
+                                danger_button(
+                                    "action-stop",
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(icon(Icon::Stop, 14.0, tokens::ON_ERROR_RED_TINT))
+                                        .child("Stop Translation"),
+                                )
+                                .on_click(cx.listener(
                                     |this, _, _window, cx| {
                                         this.stop();
                                         cx.notify();
                                     },
-                                ))),
+                                )),
+                            ),
                         ),
                 )
                 .child(mono(status_line, status_color));
@@ -847,13 +1175,31 @@ impl SetupWindow {
                 );
             }
         } else {
+            let shortcut = div()
+                .px_1()
+                .py_0p5()
+                .rounded_sm()
+                .bg(surface(tokens::KBD_BG))
+                .border_1()
+                .border_color(surface(tokens::BORDER))
+                .child(mono("⌘⇧S", tokens::ON_KBD_BG));
             area = area
-                .child(primary_button("Start Translation").on_click(cx.listener(
-                    |this, _, _window, cx| {
+                .child(
+                    primary_button(
+                        "action-start",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(Icon::Play, 15.0, tokens::ON_ACCENT_BLUE))
+                            .child("Start Translation")
+                            .child(shortcut),
+                    )
+                    .on_click(cx.listener(|this, _, _window, cx| {
                         this.start();
                         cx.notify();
-                    },
-                )))
+                    })),
+                )
                 .child(
                     div()
                         .text_size(px(13.0))
@@ -892,44 +1238,53 @@ impl SetupWindow {
                     .items_center()
                     .gap_2()
                     .child(
-                        footer_action(format!("Transcript History ({})", self.model.history_len))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.overlay = Overlay::History;
+                        footer_action(
+                            "footer-history",
+                            format!("Transcript History ({})", self.model.history_len),
+                        )
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.overlay = Overlay::History;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        footer_action("footer-export-srt", "Export SRT").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(latest) = this
+                                    .history
+                                    .sessions()
+                                    .ok()
+                                    .and_then(|s| s.into_iter().next())
+                                {
+                                    this.export_session(&latest.session_id, ExportFormat::Srt);
+                                }
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
                     .child(
-                        footer_action("Export SRT").on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(latest) = this
-                                .history
-                                .sessions()
-                                .ok()
-                                .and_then(|s| s.into_iter().next())
-                            {
-                                this.export_session(&latest.session_id, ExportFormat::Srt);
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        footer_action("Export TXT").on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(latest) = this
-                                .history
-                                .sessions()
-                                .ok()
-                                .and_then(|s| s.into_iter().next())
-                            {
-                                this.export_session(&latest.session_id, ExportFormat::Txt);
-                            }
-                            cx.notify();
-                        })),
+                        footer_action("footer-export-txt", "Export TXT").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(latest) = this
+                                    .history
+                                    .sessions()
+                                    .ok()
+                                    .and_then(|s| s.into_iter().next())
+                                {
+                                    this.export_session(&latest.session_id, ExportFormat::Txt);
+                                }
+                                cx.notify();
+                            },
+                        )),
                     ),
             )
             .child(
-                footer_action("Settings").on_click(cx.listener(|this, _, _window, cx| {
-                    this.overlay = Overlay::Settings;
-                    cx.notify();
-                })),
+                footer_action("footer-settings", "Settings").on_click(cx.listener(
+                    |this, _, _window, cx| {
+                        this.overlay = Overlay::Settings;
+                        cx.notify();
+                    },
+                )),
             )
     }
 
@@ -979,10 +1334,10 @@ impl SetupWindow {
                                     .cursor_pointer()
                                     .hover(|style| style.text_color(surface(tokens::TEXT_PRIMARY)))
                                     .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.overlay = Overlay::None;
+                                        this.dismiss_overlay();
                                         cx.notify();
                                     }))
-                                    .child("✕"),
+                                    .child(icon(Icon::Close, 14.0, tokens::TEXT_MUTED)),
                             ),
                     )
                     .child(div().p_4().flex().flex_col().gap_3().child(body)),
@@ -1097,7 +1452,14 @@ impl SetupWindow {
                     .child(setting(
                         "Startup Behavior",
                         "Keep running in background".to_owned(),
-                    ));
+                    ))
+                    .child(
+                        secondary_button("settings-show-onboarding", "Show Getting Started")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlay = Overlay::FirstRun;
+                                cx.notify();
+                            })),
+                    );
                 Some(self.overlay_panel("Settings", body, cx))
             }
             Overlay::History => Some(self.history_modal(cx)),
@@ -1129,41 +1491,50 @@ impl SetupWindow {
                 let mut action = div().flex().items_center().gap_2();
                 if job_active {
                     let cancel_id = id.clone();
-                    action = action.child(footer_action("Cancel").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.models.cancel_download(&cancel_id);
-                            cx.notify();
-                        },
-                    )));
+                    action =
+                        action.child(footer_action(format!("cancel-{id}"), "Cancel").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.models.cancel_download(&cancel_id);
+                                cx.notify();
+                            }),
+                        ));
                 } else if installed {
                     if !row.active {
                         let select_id = row.id.clone();
-                        action = action.child(footer_action("Select").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if let Err(error) = this.models.select(role, select_id.clone()) {
+                        action =
+                            action.child(footer_action(format!("select-{id}"), "Select").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Err(error) = this.models.select(role, select_id.clone())
+                                    {
+                                        this.model.error = Some(error.to_string());
+                                    }
+                                    cx.notify();
+                                }),
+                            ));
+                    }
+                    let delete_id = row.id.clone();
+                    action =
+                        action.child(footer_action(format!("delete-{id}"), "Delete").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if let Err(error) = this.models.remove(&delete_id) {
                                     this.model.error = Some(error.to_string());
                                 }
                                 cx.notify();
-                            },
-                        )));
-                    }
-                    let delete_id = row.id.clone();
-                    action = action.child(footer_action("Delete").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Err(error) = this.models.remove(&delete_id) {
-                                this.model.error = Some(error.to_string());
-                            }
-                            cx.notify();
-                        },
-                    )));
+                            }),
+                        ));
                 } else {
                     let download_id = id.clone();
-                    action = action.child(footer_action("Download").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.models.start_download(&download_id);
-                            cx.notify();
-                        },
-                    )));
+                    action = action.child(
+                        footer_action(format!("download-{id}"), "Download").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if !this.models.start_download(&download_id) {
+                                    this.model.error =
+                                        Some(format!("Could not start download for {download_id}"));
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    );
                 }
                 group = group.child(
                     div()
@@ -1261,8 +1632,8 @@ impl SetupWindow {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .child(footer_action("Copy").on_click(cx.listener(
-                                move |this, _, _, cx| {
+                            .child(footer_action(format!("copy-{copy_id}"), "Copy").on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     if let Ok(history) = this.history.load_session(&copy_id) {
                                         let text: Vec<String> = history
                                             .entries()
@@ -1274,26 +1645,28 @@ impl SetupWindow {
                                         ));
                                     }
                                     cx.notify();
-                                },
-                            )))
-                            .child(footer_action("SRT").on_click(cx.listener(
-                                move |this, _, _, cx| {
+                                }),
+                            ))
+                            .child(footer_action(format!("srt-{srt_id}"), "SRT").on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     this.export_session(&srt_id, ExportFormat::Srt);
                                     cx.notify();
-                                },
-                            )))
-                            .child(footer_action("TXT").on_click(cx.listener(
-                                move |this, _, _, cx| {
+                                }),
+                            ))
+                            .child(footer_action(format!("txt-{txt_id}"), "TXT").on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     this.export_session(&txt_id, ExportFormat::Txt);
                                     cx.notify();
-                                },
-                            )))
-                            .child(footer_action("Delete").on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    let _ = this.history.delete_session(&delete_id);
-                                    cx.notify();
-                                },
-                            ))),
+                                }),
+                            ))
+                            .child(
+                                footer_action(format!("delete-{delete_id}"), "Delete").on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ = this.history.delete_session(&delete_id);
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
                     ),
             );
         }
@@ -1386,7 +1759,7 @@ impl SetupWindow {
                     .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(surface(tokens::TEXT_PRIMARY))
-                    .child("Welcome to SubFlow"),
+                    .child("Welcome to Mox"),
             )
             .child(
                 div()
@@ -1441,16 +1814,23 @@ impl SetupWindow {
                 div()
                     .flex()
                     .gap_2()
-                    .child(secondary_button("Model Manager").on_click(cx.listener(
+                    .child(secondary_button("onboarding-model-manager", "Model Manager").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.overlay = Overlay::ModelManager;
                             cx.notify();
                         },
                     )))
-                    .child(primary_button(if ready { "Done" } else { "Skip for now" }).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.first_run_done = true;
+                    .child(
+                        // Skip only hides the guide for this session; the
+                        // primary button (or close) persists dismissal.
+                        secondary_button("onboarding-skip", "Skip").on_click(cx.listener(|this, _, _, cx| {
                             this.overlay = Overlay::None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(primary_button("onboarding-done", if ready { "Done" } else { "Skip for now" }).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.complete_onboarding();
                             cx.notify();
                         }),
                     )),
@@ -1497,18 +1877,40 @@ impl Render for SetupWindow {
             .text_color(surface(tokens::ON_BG))
             .font_family(tokens::FONT_SANS)
             .text_size(px(13.0))
+            // The shortcut mirrors the button: start when idle, stop when active.
+            .on_action(cx.listener(|this, _: &ToggleTranslation, _window, cx| {
+                if this.is_active() {
+                    this.stop();
+                } else {
+                    this.start();
+                }
+                cx.notify();
+            }))
+            // Escape dismisses the open overlay so the window is never trapped.
+            .on_key_down(
+                cx.listener(|this, event: &gpui::KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "escape" && this.overlay != Overlay::None {
+                        this.dismiss_overlay();
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.header(cx))
             .child(
                 div()
+                    .id("mox-main-content")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .gap_3()
                     .p_4()
-                    .overflow_hidden()
+                    // The cards can exceed the window height; scroll instead
+                    // of clipping controls the user needs.
+                    .overflow_y_scroll()
                     .child(self.audio_card(cx))
                     .child(self.models_card(cx))
                     .child(self.translation_card(cx))
+                    .child(self.connection_card(cx))
                     .child(self.action_area(cx)),
             )
             .child(self.footer(cx))

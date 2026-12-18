@@ -15,12 +15,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assets;
 pub mod components;
 pub mod models;
 pub mod runtime;
 pub mod setup_window;
+pub mod stt_helper;
 pub mod tokens;
 
+pub use assets::{register_fonts, Assets, Icon};
 pub use models::{JobState, ModelManager, ModelRow};
 pub use runtime::{Runtime, RuntimeError, RuntimeSnapshot};
 pub use setup_window::SetupWindow;
+pub use stt_helper::{
+    HelperError, HelperEvent, HelperPaths, HelperState, SttHelperProcess, HELPER_BACKEND_NAME,
+};

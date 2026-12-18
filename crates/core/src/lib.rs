@@ -20,6 +20,7 @@ pub mod pipeline;
 pub mod session;
 pub mod settings;
 pub mod speech;
+pub mod subprocess;
 pub mod subtitle;
 pub mod translation;
 pub mod vad;
@@ -48,6 +49,9 @@ pub use session::{
 };
 pub use settings::{ConfigError, LoadedConfig, SettingsStore, CONFIG_FILE_NAME};
 pub use speech::{SpeechSegment, SpeechSegmentKind};
+pub use subprocess::{
+    executable_name, resolve_sibling_executable, sibling_executable_candidates, STT_HELPER_NAME,
+};
 pub use subtitle::{
     ApplyOutcome, SegmentTracker, SubtitleEvent, SubtitleStage, SubtitleState, SubtitleTiming,
     PROTOCOL_VERSION,
