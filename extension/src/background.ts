@@ -20,9 +20,15 @@ import {
   reduce,
   validBridgeUrl,
 } from "./shared/connection.js";
+import {
+  defaultPreferences,
+  sanitizePreferences,
+  type OverlayPreferences,
+} from "./shared/store.js";
 
 const BRIDGE_URL_KEY = "mox.bridge.url";
 const PAIRING_CODE_KEY = "mox.pairing.code";
+const PREFERENCES_KEY = "mox.overlay.preferences";
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 15_000;
 
@@ -258,6 +264,53 @@ function manualRetry(): void {
   void connect();
 }
 
+/**
+ * Overlay preferences persist across browser restarts in local storage.
+ * They are owned here so every tab and the popup see the same values.
+ */
+let preferences: OverlayPreferences = defaultPreferences();
+
+async function loadPreferences(): Promise<OverlayPreferences> {
+  const stored = await chrome.storage.local.get([PREFERENCES_KEY]);
+  preferences = sanitizePreferences(stored[PREFERENCES_KEY]);
+  return preferences;
+}
+
+/** Deliver the current preferences to every open presentation tab. */
+async function broadcastPreferences(): Promise<void> {
+  const tabs = await chrome.tabs.query({});
+  await Promise.all(
+    tabs.map(async (tab) => {
+      if (tab.id === undefined) return;
+      try {
+        await chrome.tabs.sendMessage(tab.id, {
+          type: "mox.preferences",
+          preferences,
+        });
+      } catch {
+        // No content script in that tab; nothing to update.
+      }
+    }),
+  );
+}
+
+async function savePreferences(partial: unknown): Promise<OverlayPreferences> {
+  preferences = sanitizePreferences({ ...preferences, ...(partial as object) });
+  await chrome.storage.local.set({ [PREFERENCES_KEY]: preferences });
+  await broadcastPreferences();
+  // Mirror the subset the Rust bridge understands, so the desktop side can
+  // report the presentation settings actually in use.
+  void send({
+    type: "preferences",
+    instant_visible: preferences.instant_visible,
+    final_visible: preferences.final_visible,
+    font_scale: preferences.font_size / 16,
+    background_opacity: preferences.background_opacity / 100,
+    final_panel_collapsed: preferences.final_collapsed,
+  });
+  return preferences;
+}
+
 async function restore(): Promise<void> {
   const stored = await chrome.storage.session.get([CONNECTION_STATE_KEY]);
   const saved = stored[CONNECTION_STATE_KEY] as ConnectionState | undefined;
@@ -265,6 +318,7 @@ async function restore(): Promise<void> {
   state = saved
     ? reduce(initialState(settings.bridgeUrl), { type: "restored", state: saved })
     : initialState(settings.bridgeUrl);
+  await loadPreferences();
 }
 
 /** Startup work; messages wait for it so replies never race the restore. */
@@ -287,13 +341,17 @@ chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) =
     pairingCode?: string;
   };
   switch (msg.type) {
-    case "mox.preferences":
-      if (msg.preferences) {
-        // The bridge expects a nested `preferences` payload object.
-        void send({ type: "preferences", ...msg.preferences } as unknown as ClientToServer);
-      }
-      sendResponse({ ok: true });
-      break;
+    case "mox.save-preferences":
+      void savePreferences(msg.preferences).then((saved) => sendResponse({ preferences: saved }));
+      return true;
+    case "mox.get-preferences":
+      void ready.then(() => sendResponse({ preferences }));
+      return true;
+    case "mox.reset-layout":
+      void savePreferences({ instant_box: null, final_box: null, final_collapsed: false }).then(
+        (saved) => sendResponse({ preferences: saved }),
+      );
+      return true;
     case "mox.connect":
       halted = false;
       cancelReconnect();

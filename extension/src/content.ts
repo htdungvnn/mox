@@ -3,38 +3,67 @@
  * root so host page styles cannot leak in, and renders Instant Bottom /
  * Final Right events forwarded by the background worker.
  *
+ * Activation: the overlay starts hidden on every page load. Only the popup
+ * (through the background worker) enables it, and preferences persist.
+ *
  * Presentation only; no audio capture or inference.
  */
 
 import { isSubtitleEvent, shortLanguageTag, type SubtitleEvent } from "./shared/protocol.js";
-import { SubtitleStore, formatClock } from "./shared/store.js";
+import {
+  SubtitleStore,
+  defaultPreferences,
+  formatClock,
+  sanitizePreferences,
+  type OverlayPreferences,
+  type RegionBox,
+} from "./shared/store.js";
 
 const HOST_ID = "mox-subtitle-overlay-host";
 
 interface OverlayElements {
   root: ShadowRoot;
+  host: HTMLElement;
+  layer: HTMLElement;
   instant: HTMLElement;
   instantText: HTMLElement;
   finalPanel: HTMLElement;
   finalList: HTMLElement;
-  status: HTMLElement;
-  toolbar: HTMLElement;
+  finalPill: HTMLButtonElement;
+  finalCollapse: HTMLButtonElement;
 }
 
 const state = {
   store: new SubtitleStore(5),
-  instantVisible: true,
-  finalVisible: true,
-  finalCollapsed: false,
-  fontScale: 1,
-  opacity: 0.8,
+  prefs: defaultPreferences(),
 };
 
 let elements: OverlayElements | null = null;
 
+// ---------- Video tracking ----------
+
+/** Resolve the visible video rectangle, or null when no video is playing. */
+function videoRect(): { left: number; top: number; width: number; height: number } | null {
+  const videos = Array.from(document.querySelectorAll("video")).filter((video) => {
+    const rect = video.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && !video.hidden;
+  });
+  if (videos.length === 0) return null;
+  // Prefer the largest visible video: that is the one being watched.
+  const video = videos.reduce((best, candidate) =>
+    candidate.getBoundingClientRect().width * candidate.getBoundingClientRect().height >
+    best.getBoundingClientRect().width * best.getBoundingClientRect().height
+      ? candidate
+      : best,
+  );
+  const rect = video.getBoundingClientRect();
+  return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+}
+
+// ---------- Mounting ----------
+
 function mountOverlay(): OverlayElements {
-  const existing = document.getElementById(HOST_ID);
-  if (existing) existing.remove();
+  document.getElementById(HOST_ID)?.remove();
 
   const host = document.createElement("div");
   host.id = HOST_ID;
@@ -50,71 +79,52 @@ function mountOverlay(): OverlayElements {
   style.href = chrome.runtime.getURL("overlay.css");
   root.append(style);
 
-  // Layer container pinned to the video viewport.
   const layer = document.createElement("div");
   layer.className = "mox-layer";
 
-  // --- Final Right panel ---
+  // --- Final Right ---
   const finalPanel = document.createElement("aside");
-  finalPanel.className = "mox-final";
+  finalPanel.className = "mox-region mox-surface mox-final";
   finalPanel.setAttribute("aria-label", "Final Vietnamese translations");
   const finalHeader = document.createElement("div");
   finalHeader.className = "mox-final-header";
   const finalTitle = document.createElement("span");
   finalTitle.className = "mox-final-title";
-  finalTitle.innerHTML = '<span class="mox-dot mox-dot-emerald"></span>Final';
-  const finalModel = document.createElement("span");
-  finalModel.className = "mox-muted";
-  finalModel.textContent = "mox";
-  finalHeader.append(finalTitle, finalModel);
+  finalTitle.textContent = "Final";
+  const finalCollapse = document.createElement("button");
+  finalCollapse.type = "button";
+  finalCollapse.className = "mox-final-collapse";
+  finalCollapse.textContent = "›";
+  finalCollapse.setAttribute("aria-label", "Collapse Final panel");
+  finalCollapse.addEventListener("click", () => setCollapsed(true));
+  finalHeader.append(finalTitle, finalCollapse);
   const finalList = document.createElement("div");
   finalList.className = "mox-final-list";
   finalPanel.append(finalHeader, finalList);
 
-  // --- Instant Bottom caption ---
+  const finalPill = document.createElement("button");
+  finalPill.type = "button";
+  finalPill.className = "mox-surface mox-final-pill";
+  finalPill.textContent = "‹ Final";
+  finalPill.setAttribute("aria-label", "Expand Final subtitles");
+  finalPill.addEventListener("click", () => setCollapsed(false));
+
+  // --- Instant Bottom ---
   const instant = document.createElement("section");
-  instant.className = "mox-instant";
+  instant.className = "mox-region mox-surface mox-instant";
   instant.setAttribute("aria-label", "Instant provisional caption");
-  const instantDot = document.createElement("span");
-  instantDot.className = "mox-dot mox-dot-blue";
   const instantText = document.createElement("p");
   instantText.className = "mox-instant-text";
-  instant.append(instantDot, instantText);
+  instant.append(instantText);
 
-  // --- Hover toolbar ---
-  const toolbar = document.createElement("div");
-  toolbar.className = "mox-toolbar";
-  const status = document.createElement("span");
-  status.className = "mox-status";
-  status.textContent = "mox · connecting";
-  toolbar.append(status);
-
-  const toolbarButtons: Array<[string, string, () => void]> = [
-    ["Instant", "⚡", () => toggleInstant()],
-    ["Final", "▤", () => toggleFinal()],
-    ["A-", "A−", () => stepFont(-1)],
-    ["A+", "A+", () => stepFont(1)],
-    ["Opacity", "◐", () => cycleOpacity()],
-    ["Collapse", "›", () => collapseFinal()],
-    ["Close", "✕", () => hideOverlay()],
-  ];
-  for (const [label, text, action] of toolbarButtons) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "mox-toolbar-button";
-    button.title = label;
-    button.setAttribute("aria-label", label);
-    button.textContent = text;
-    button.addEventListener("click", action);
-    toolbar.append(button);
-  }
-
-  layer.append(toolbar, finalPanel, instant);
+  layer.append(finalPanel, finalPill, instant);
   root.append(layer);
   document.documentElement.append(host);
 
-  elements = { root, instant, instantText, finalPanel, finalList, status, toolbar };
-  applyVisibility();
+  elements = { root, host, layer, instant, instantText, finalPanel, finalList, finalPill, finalCollapse };
+  makeDraggable(instant, "instant");
+  makeDraggable(finalPanel, "final");
+  applyPreferences();
   return elements;
 }
 
@@ -122,59 +132,189 @@ function ensureOverlay(): OverlayElements {
   return elements ?? mountOverlay();
 }
 
-function applyVisibility(): void {
+// ---------- Preferences ----------
+
+function applyPreferences(): void {
   if (!elements) return;
-  elements.instant.hidden = !state.instantVisible;
-  elements.finalPanel.hidden = !state.finalVisible || state.finalCollapsed;
-  elements.instant.style.setProperty("--mox-font-scale", String(state.fontScale));
-  elements.finalPanel.style.setProperty("--mox-font-scale", String(state.fontScale));
-  elements.instant.style.setProperty("--mox-opacity", String(state.opacity));
-  elements.finalPanel.style.setProperty("--mox-opacity", String(state.opacity));
+  const prefs = state.prefs;
+  const host = elements.host;
+  host.style.setProperty("--mox-bg-opacity", String(prefs.background_opacity / 100));
+  host.style.setProperty("--mox-blur", `${prefs.blur}px`);
+  host.style.setProperty("--mox-font-size", `${prefs.font_size}px`);
+  host.dataset.enabled = String(prefs.enabled);
+
+  elements.instant.hidden = !prefs.enabled || !prefs.instant_visible;
+  const showFinal = prefs.enabled && prefs.final_visible;
+  elements.finalPanel.hidden = !showFinal || prefs.final_collapsed;
+  elements.finalPill.hidden = !showFinal || !prefs.final_collapsed;
+
+  positionRegions();
+  render();
 }
 
-function toggleInstant(): void {
-  state.instantVisible = !state.instantVisible;
-  applyVisibility();
-  publishPreferences();
+function setPreferences(value: unknown): void {
+  const previous = state.prefs;
+  state.prefs = sanitizePreferences(value);
+  const el = ensureOverlay();
+  // Adopt saved boxes only when they changed (e.g. after a reset).
+  if (!sameBox(previous.instant_box, state.prefs.instant_box)) applyBox(el.instant, "instant");
+  if (!sameBox(previous.final_box, state.prefs.final_box)) applyBox(el.finalPanel, "final");
+  applyPreferences();
 }
 
-function toggleFinal(): void {
-  state.finalVisible = !state.finalVisible;
-  applyVisibility();
-  publishPreferences();
+function sameBox(a: RegionBox | null, b: RegionBox | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
-function stepFont(delta: number): void {
-  state.fontScale = Math.min(1.5, Math.max(0.75, state.fontScale + delta * 0.125));
-  applyVisibility();
-  publishPreferences();
+function applyBox(element: HTMLElement, which: "instant" | "final"): void {
+  const target = which === "instant" ? state.prefs.instant_box : state.prefs.final_box;
+  if (target) {
+    element.style.left = `${target.x}px`;
+    element.style.top = `${target.y}px`;
+    element.style.right = "auto";
+    element.style.bottom = "auto";
+    element.style.width = `${target.width}px`;
+    if (which === "final") element.style.height = `${target.height}px`;
+    element.style.transform = "none";
+  } else {
+    element.style.left = "";
+    element.style.top = "";
+    element.style.right = "";
+    element.style.bottom = "";
+    element.style.width = "";
+    element.style.height = "";
+    element.style.transform = "";
+  }
 }
 
-function cycleOpacity(): void {
-  const levels = [0.8, 0.95, 0.65];
-  const index = levels.indexOf(state.opacity);
-  state.opacity = levels[(index + 1) % levels.length] ?? 0.8;
-  applyVisibility();
-  publishPreferences();
+function positionRegions(): void {
+  if (!elements) return;
+  const rect = videoRect();
+  const layer = elements.layer;
+  if (!rect) {
+    layer.hidden = true;
+    return;
+  }
+  layer.hidden = false;
+  layer.style.left = `${rect.left}px`;
+  layer.style.top = `${rect.top}px`;
+  layer.style.width = `${rect.width}px`;
+  layer.style.height = `${rect.height}px`;
+  applyBox(elements.instant, "instant");
+  applyBox(elements.finalPanel, "final");
 }
 
-function collapseFinal(): void {
-  state.finalCollapsed = !state.finalCollapsed;
-  applyVisibility();
-  publishPreferences();
+function setCollapsed(collapsed: boolean): void {
+  state.prefs = { ...state.prefs, final_collapsed: collapsed };
+  applyPreferences();
+  savePreferences();
 }
 
-function hideOverlay(): void {
-  state.instantVisible = false;
-  state.finalVisible = false;
-  applyVisibility();
+function savePreferences(partial: Partial<OverlayPreferences> = state.prefs): void {
+  void chrome.runtime
+    .sendMessage({ type: "mox.save-preferences", preferences: partial })
+    .catch(() => {
+      // Worker asleep; the popup will re-read persisted values next time.
+    });
 }
+
+// ---------- Drag / resize ----------
+
+function makeDraggable(element: HTMLElement, which: "instant" | "final"): void {
+  element.addEventListener("pointerdown", (down: PointerEvent) => {
+    if ((down.target as HTMLElement).classList.contains("mox-handle")) return;
+    if (!state.prefs.enabled) return;
+    down.preventDefault();
+    const start = element.getBoundingClientRect();
+    const layerRect = elements!.layer.getBoundingClientRect();
+    const originX = down.clientX;
+    const originY = down.clientY;
+    element.classList.add("mox-interacting");
+    element.setPointerCapture(down.pointerId);
+
+    const move = (event: PointerEvent): void => {
+      const box: RegionBox = {
+        x: clampValue(start.left - layerRect.left + event.clientX - originX, 0, layerRect.width - start.width),
+        y: clampValue(start.top - layerRect.top + event.clientY - originY, 0, layerRect.height - start.height),
+        width: start.width,
+        height: start.height,
+      };
+      setBox(which, box, element);
+    };
+    const up = (): void => {
+      element.classList.remove("mox-interacting");
+      element.removeEventListener("pointermove", move);
+      element.removeEventListener("pointerup", up);
+      element.removeEventListener("pointercancel", up);
+      savePreferences();
+    };
+    element.addEventListener("pointermove", move);
+    element.addEventListener("pointerup", up);
+    element.addEventListener("pointercancel", up);
+  });
+
+  const handle = document.createElement("span");
+  handle.className = "mox-affordance mox-handle";
+  handle.setAttribute("aria-hidden", "true");
+  handle.addEventListener("pointerdown", (down: PointerEvent) => {
+    if (!state.prefs.enabled) return;
+    down.preventDefault();
+    down.stopPropagation();
+    const start = element.getBoundingClientRect();
+    const originX = down.clientX;
+    const originY = down.clientY;
+    const layerRect = elements!.layer.getBoundingClientRect();
+    handle.setPointerCapture(down.pointerId);
+    element.classList.add("mox-interacting");
+
+    const move = (event: PointerEvent): void => {
+      const box: RegionBox = {
+        x: start.left - layerRect.left,
+        y: start.top - layerRect.top,
+        width: clampValue(start.width + event.clientX - originX, 120, layerRect.width - (start.left - layerRect.left)),
+        height: clampValue(start.height + event.clientY - originY, 40, layerRect.height - (start.top - layerRect.top)),
+      };
+      setBox(which, box, element);
+    };
+    const up = (): void => {
+      element.classList.remove("mox-interacting");
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", up);
+      handle.removeEventListener("pointercancel", up);
+      savePreferences();
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", up);
+    handle.addEventListener("pointercancel", up);
+  });
+  element.append(handle);
+}
+
+function clampValue(value: number, min: number, max: number): number {
+  return Math.min(Math.max(min, value), Math.max(min, max));
+}
+
+function setBox(which: "instant" | "final", box: RegionBox, element: HTMLElement): void {
+  state.prefs = which === "instant"
+    ? { ...state.prefs, instant_box: box }
+    : { ...state.prefs, final_box: box };
+  element.style.left = `${box.x}px`;
+  element.style.top = `${box.y}px`;
+  element.style.right = "auto";
+  element.style.bottom = "auto";
+  element.style.width = `${box.width}px`;
+  element.style.height = `${box.height}px`;
+  element.style.transform = "none";
+}
+
+// ---------- Rendering ----------
 
 function render(): void {
   const el = ensureOverlay();
   const instantEvent = state.store.instantEvent;
   el.instantText.textContent = instantEvent?.vietnamese ?? "";
-  el.instant.hidden = !state.instantVisible || !instantEvent;
+  el.instant.hidden = !state.prefs.enabled || !state.prefs.instant_visible || !instantEvent;
 
   el.finalList.replaceChildren();
   for (const entry of state.store.finals) {
@@ -204,28 +344,13 @@ function handleEvent(raw: unknown): void {
   if (result.accepted) render();
 }
 
-/** Push current presentation preferences to the background worker. */
-function publishPreferences(): void {
-  void chrome.runtime
-    .sendMessage({
-      type: "mox.preferences",
-      preferences: {
-        instant_visible: state.instantVisible,
-        final_visible: state.finalVisible,
-        font_scale: state.fontScale,
-        background_opacity: state.opacity,
-        final_panel_collapsed: state.finalCollapsed,
-      },
-    })
-    .catch(() => {
-      // Service worker asleep; the next toggle retries.
-    });
-}
+// ---------- Messaging ----------
 
 chrome.runtime.onMessage.addListener((message: unknown) => {
   if (typeof message !== "object" || message === null) return;
-  const msg = message as { type?: string; event?: unknown };
+  const msg = message as { type?: string; event?: unknown; preferences?: unknown };
   if (msg.type === "mox.subtitle") handleEvent(msg.event);
+  if (msg.type === "mox.preferences") setPreferences(msg.preferences);
 });
 
 // SPA navigations can remove the host node; remount lazily on the next event.
@@ -234,4 +359,28 @@ const observer = new MutationObserver(() => {
 });
 observer.observe(document.documentElement, { childList: true, subtree: false });
 
-ensureOverlay();
+// Keep the overlay glued to the video while it moves, resizes, or goes
+// fullscreen. A plain rAF loop is cheap and avoids missing transitions.
+let lastKey = "";
+function track(): void {
+  const rect = videoRect();
+  const key = rect ? `${rect.left},${rect.top},${rect.width},${rect.height}` : "none";
+  if (key !== lastKey) {
+    lastKey = key;
+    positionRegions();
+  }
+  requestAnimationFrame(track);
+}
+requestAnimationFrame(track);
+
+// The overlay starts hidden; ask the worker for the persisted preferences.
+void chrome.runtime
+  .sendMessage({ type: "mox.get-preferences" })
+  .then((response: unknown) => {
+    const prefs = (response as { preferences?: unknown } | undefined)?.preferences;
+    if (prefs) setPreferences(prefs);
+    else mountOverlay();
+  })
+  .catch(() => {
+    mountOverlay();
+  });

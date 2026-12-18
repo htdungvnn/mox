@@ -7,6 +7,7 @@
 
 import type { ConnectionState } from "./shared/connection.js";
 import { DEFAULT_BRIDGE_URL, validBridgeUrl } from "./shared/connection.js";
+import type { OverlayPreferences } from "./shared/store.js";
 
 // Module scope keeps these element handles from colliding with page globals.
 export {};
@@ -23,6 +24,23 @@ const statusLine = document.getElementById("status") as HTMLParagraphElement;
 const pairingField = document.getElementById("pairing-field") as HTMLLabelElement;
 const codeHint = document.getElementById("code-hint") as HTMLSpanElement;
 const addressLine = document.getElementById("address-line") as HTMLParagraphElement;
+const backendStatus = document.getElementById("backend-status") as HTMLSpanElement;
+const authStatus = document.getElementById("auth-status") as HTMLSpanElement;
+const overlayStatus = document.getElementById("overlay-status") as HTMLSpanElement;
+
+const toggleEnabled = document.getElementById("toggle-enabled") as HTMLButtonElement;
+const toggleInstant = document.getElementById("toggle-instant") as HTMLButtonElement;
+const toggleFinal = document.getElementById("toggle-final") as HTMLButtonElement;
+const rangeFontSize = document.getElementById("range-font-size") as HTMLInputElement;
+const rangeOpacity = document.getElementById("range-opacity") as HTMLInputElement;
+const rangeBlur = document.getElementById("range-blur") as HTMLInputElement;
+const valFontSize = document.getElementById("val-font-size") as HTMLSpanElement;
+const valOpacity = document.getElementById("val-opacity") as HTMLSpanElement;
+const valBlur = document.getElementById("val-blur") as HTMLSpanElement;
+const resetLayout = document.getElementById("reset-layout") as HTMLButtonElement;
+
+/** Latest preference snapshot; controls render from it, never from local state. */
+let preferences: OverlayPreferences | null = null;
 
 const STATUS_CLASSES = ["status-connected", "status-pending", "status-error", "status-idle"];
 
@@ -83,7 +101,89 @@ function render(state: ConnectionState): void {
   // A hint from the bridge is useful before authentication only.
   const hint = showPairingInput && state.pairingCodeHint ? `Bridge code: ${state.pairingCodeHint}` : "";
   codeHint.textContent = hint;
+
+  backendStatus.textContent =
+    state.phase === "error" && state.errorKind === "backend_unavailable"
+      ? "Disconnected"
+      : state.phase === "connecting" || state.phase === "connected"
+        ? "Connecting"
+        : state.phase === "disconnected"
+          ? "Disconnected"
+          : "Connected";
+  authStatus.textContent = state.phase === "authenticated" ? "Authenticated" : "Not paired";
 }
+
+/** Render the overlay controls from the latest preference snapshot. */
+function renderPreferences(next: OverlayPreferences): void {
+  preferences = next;
+  const setSwitch = (button: HTMLButtonElement, checked: boolean): void => {
+    button.setAttribute("aria-checked", String(checked));
+  };
+  setSwitch(toggleEnabled, next.enabled);
+  setSwitch(toggleInstant, next.instant_visible);
+  setSwitch(toggleFinal, next.final_visible);
+  rangeFontSize.value = String(next.font_size);
+  rangeOpacity.value = String(next.background_opacity);
+  rangeBlur.value = String(next.blur);
+  valFontSize.textContent = `${next.font_size}px`;
+  valOpacity.textContent = `${next.background_opacity}%`;
+  valBlur.textContent = `${next.blur}px`;
+  overlayStatus.textContent = next.enabled ? "Enabled" : "Off";
+}
+
+async function requestPreferences(): Promise<void> {
+  try {
+    const response = (await chrome.runtime.sendMessage({ type: "mox.get-preferences" })) as
+      | { preferences?: OverlayPreferences }
+      | undefined;
+    if (response?.preferences) renderPreferences(response.preferences);
+  } catch {
+    // Worker not reachable; controls stay at their markup defaults.
+  }
+}
+
+async function save(partial: Partial<OverlayPreferences>): Promise<void> {
+  if (!preferences) return;
+  // Optimistic render, then adopt whatever the worker persisted.
+  renderPreferences({ ...preferences, ...partial });
+  try {
+    const response = (await chrome.runtime.sendMessage({
+      type: "mox.save-preferences",
+      preferences: partial,
+    })) as { preferences?: OverlayPreferences } | undefined;
+    if (response?.preferences) renderPreferences(response.preferences);
+  } catch {
+    await requestPreferences();
+  }
+}
+
+toggleEnabled.addEventListener("click", () => {
+  if (preferences) void save({ enabled: !preferences.enabled });
+});
+toggleInstant.addEventListener("click", () => {
+  if (preferences) void save({ instant_visible: !preferences.instant_visible });
+});
+toggleFinal.addEventListener("click", () => {
+  if (preferences) void save({ final_visible: !preferences.final_visible });
+});
+rangeFontSize.addEventListener("input", () => {
+  if (preferences) void save({ font_size: Number(rangeFontSize.value) });
+});
+rangeOpacity.addEventListener("input", () => {
+  if (preferences) void save({ background_opacity: Number(rangeOpacity.value) });
+});
+rangeBlur.addEventListener("input", () => {
+  if (preferences) void save({ blur: Number(rangeBlur.value) });
+});
+resetLayout.addEventListener("click", () => {
+  void chrome.runtime
+    .sendMessage({ type: "mox.reset-layout" })
+    .then((response: unknown) => {
+      const next = (response as { preferences?: OverlayPreferences } | undefined)?.preferences;
+      if (next) renderPreferences(next);
+    })
+    .catch(() => requestPreferences());
+});
 
 function actionableError(state: ConnectionState): string {
   switch (state.errorKind) {
@@ -146,11 +246,14 @@ retryButton.addEventListener("click", () => {
 
 chrome.runtime.onMessage.addListener((message: unknown) => {
   if (typeof message === "object" && message !== null) {
-    const msg = message as { type?: string; state?: ConnectionState };
+    const msg = message as { type?: string; state?: ConnectionState; preferences?: OverlayPreferences };
     if (msg.type === "mox.connection-state" && msg.state) {
       render(msg.state);
+    }
+    if (msg.type === "mox.preferences" && msg.preferences) {
+      renderPreferences(msg.preferences);
     }
   }
 });
 
-void loadInputs().then(() => requestState());
+void loadInputs().then(() => Promise.all([requestState(), requestPreferences()]));

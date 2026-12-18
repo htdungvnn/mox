@@ -103,12 +103,22 @@ try {
     throw new Error("pairing input must be hidden after authentication");
   }
   console.log("popup restored after reopen");
-  await reopened.close();
   // The page is the active subtitle tab.
   await page.bringToFront();
 
   const overlay = page.locator("#mox-subtitle-overlay-host");
   await overlay.waitFor({ state: "attached", timeout: 10_000 });
+
+  // The overlay never auto-enables: regions stay hidden until the user turns
+  // subtitles on from the popup.
+  const instantRegion = page.locator("#mox-subtitle-overlay-host >> .mox-instant");
+  if (await instantRegion.isVisible()) {
+    throw new Error("overlay must stay off before the user enables it");
+  }
+  await reopened.bringToFront();
+  await reopened.click("#toggle-enabled");
+  await reopened.close();
+  await page.bringToFront();
 
   const shadow = (selector) => page.locator(`#mox-subtitle-overlay-host >> ${selector}`);
   const finalEntry = shadow(".mox-final-entry").last();

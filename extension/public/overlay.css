@@ -1,216 +1,219 @@
 /*
  * Subtitle overlay styles, scoped inside a Shadow DOM root.
- * Tokens mirror the Stitch design system for the mox project.
+ * Visual language follows the Stitch "Browser Subtitle Overlay" design:
+ * black translucent surfaces, white subtitle text, subtle blur, and
+ * interaction affordances that only appear while hovering or dragging.
  */
 
 :host {
-  --mox-bg: #0f1115;
-  --mox-card: #161920;
-  --mox-border: rgba(243, 244, 246, 0.15);
-  --mox-text: #f3f4f6;
-  --mox-muted: #9ca3af;
-  --mox-blue: #3b82f6;
-  --mox-emerald: #10b981;
-  --mox-emerald-tint: #003824;
-  --mox-on-emerald-tint: #beffdb;
   --mox-font-sans: Inter, "Noto Sans", "Hiragino Sans", "Yu Gothic", "PingFang SC",
     "Microsoft YaHei", system-ui, sans-serif;
   --mox-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  --mox-opacity: 0.8;
-  --mox-font-scale: 1;
+  --mox-bg-opacity: 0.55;
+  --mox-blur: 8px;
+  --mox-font-size: 16px;
   all: initial;
   font-family: var(--mox-font-sans);
 }
 
+/* Class rules like `.mox-instant { display: flex }` otherwise beat the UA's
+   `[hidden] { display: none }`, leaving regions visible while disabled. */
+[hidden] {
+  display: none !important;
+}
+
+/* Layer matches the resolved video rectangle; regions are positioned
+   inside it so they can never leave the video. */
 .mox-layer {
   position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  padding: 24px;
+  box-sizing: border-box;
   pointer-events: none;
+}
+
+.mox-surface {
+  background-color: rgba(0, 0, 0, var(--mox-bg-opacity));
+  -webkit-backdrop-filter: blur(var(--mox-blur));
+  backdrop-filter: blur(var(--mox-blur));
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #ffffff;
   box-sizing: border-box;
 }
 
-/* ---------- Toolbar (hover, interactive) ---------- */
-
-.mox-toolbar {
-  align-self: flex-end;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--mox-border);
-  background: color-mix(in srgb, var(--mox-bg) 80%, transparent);
-  backdrop-filter: blur(4px);
+.mox-region {
+  position: absolute;
   pointer-events: auto;
-  opacity: 0;
-  transition: opacity 150ms cubic-bezier(0.2, 0, 0, 1);
+  transition: border-color 150ms ease;
 }
 
-.mox-layer:hover .mox-toolbar,
-.mox-toolbar:focus-within {
+.mox-region:hover,
+.mox-region.mox-interacting {
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
+.mox-region.mox-interacting {
+  cursor: move;
+}
+
+/* Drag / resize affordances exist but stay invisible until hover or drag. */
+.mox-affordance {
+  opacity: 0;
+  transition: opacity 150ms ease;
+  pointer-events: none;
+  color: #b8b8b8;
+  font-family: var(--mox-font-mono);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.mox-region:hover .mox-affordance,
+.mox-region.mox-interacting .mox-affordance {
   opacity: 1;
 }
 
-.mox-status {
-  font-family: var(--mox-font-mono);
-  font-size: 11px;
-  color: var(--mox-text);
-  margin-right: 4px;
+.mox-handle {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 12px;
+  height: 12px;
+  pointer-events: auto;
+  cursor: nwse-resize;
+  border-right: 2px solid rgba(255, 255, 255, 0.6);
+  border-bottom: 2px solid rgba(255, 255, 255, 0.6);
 }
 
-.mox-toolbar-button {
-  display: inline-flex;
+/* ---------- Instant Bottom ---------- */
+
+.mox-instant {
+  left: 50%;
+  bottom: 48px;
+  transform: translateX(-50%);
+  max-width: 75%;
+  min-width: 160px;
+  display: flex;
   align-items: center;
   justify-content: center;
-  min-width: 24px;
-  height: 24px;
-  padding: 0 4px;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--mox-muted);
-  font-family: var(--mox-font-mono);
-  font-size: 11px;
-  cursor: pointer;
+  gap: 8px;
+  padding: 8px 16px;
+  border-radius: 12px;
 }
 
-.mox-toolbar-button:hover {
-  background: #1e222b;
-  color: var(--mox-text);
+.mox-instant-text {
+  margin: 0;
+  text-align: center;
+  font-size: var(--mox-font-size);
+  line-height: 1.4;
+  font-weight: 500;
+  color: #ffffff;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 /* ---------- Final Right ---------- */
 
 .mox-final {
-  align-self: flex-end;
-  width: min(288px, 40vw);
+  right: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 256px;
   max-height: 60%;
   display: flex;
   flex-direction: column;
   overflow: hidden;
   border-radius: 12px;
-  border: 1px solid var(--mox-border);
-  background: color-mix(in srgb, var(--mox-bg) calc(var(--mox-opacity) * 100%), transparent);
-  backdrop-filter: blur(4px);
-  pointer-events: auto;
-  margin-top: 12px;
-  margin-bottom: 12px;
 }
 
 .mox-final-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 12px;
-  border-bottom: 1px solid var(--mox-border);
+  padding: 4px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 .mox-final-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
   font-family: var(--mox-font-mono);
   font-size: 11px;
-  color: var(--mox-on-emerald-tint);
+  color: #ffffff;
+}
+
+.mox-final-collapse {
+  border: none;
+  background: transparent;
+  color: #b8b8b8;
+  font-family: var(--mox-font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0 4px;
+}
+
+.mox-final-collapse:hover {
+  color: #ffffff;
 }
 
 .mox-final-list {
   overflow-y: auto;
   overscroll-behavior: contain;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .mox-final-entry {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 12px;
-  border-bottom: 1px solid rgba(243, 244, 246, 0.1);
+  gap: 2px;
 }
 
-.mox-final-entry:last-child {
-  border-bottom: none;
-  border-left: 2px solid var(--mox-emerald);
-  background: rgba(22, 25, 32, 0.6);
+.mox-final-entry + .mox-final-entry {
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 8px;
+}
+
+.mox-final-entry:last-child p {
+  color: #ffffff;
+  font-weight: 500;
 }
 
 .mox-final-meta {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
 }
 
 .mox-clock {
   font-family: var(--mox-font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  color: var(--mox-muted);
+  color: #b8b8b8;
 }
 
 .mox-lang {
-  padding: 0 4px;
-  border-radius: 4px;
-  background: var(--mox-emerald-tint);
-  color: var(--mox-on-emerald-tint);
   font-family: var(--mox-font-mono);
-  font-size: 11px;
+  font-size: 10px;
+  color: #b8b8b8;
 }
 
 .mox-final-entry p {
   margin: 0;
-  font-size: calc(13px * var(--mox-font-scale));
-  line-height: 20px;
-  color: var(--mox-text);
+  font-size: calc(var(--mox-font-size) - 2px);
+  line-height: 1.35;
+  color: #b8b8b8;
 }
 
-/* ---------- Instant Bottom ---------- */
-
-.mox-instant {
-  align-self: center;
-  max-width: min(672px, 80vw);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 24px;
-  border-radius: 12px;
-  border: 1px solid var(--mox-border);
-  background: color-mix(in srgb, var(--mox-bg) calc(var(--mox-opacity) * 100%), transparent);
-  backdrop-filter: blur(4px);
-}
-
-.mox-instant-text {
-  margin: 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  text-align: center;
-  font-size: calc(20px * var(--mox-font-scale));
-  line-height: 28px;
-  font-weight: 600;
-  color: var(--mox-text);
-}
-
-.mox-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 9999px;
-}
-
-.mox-dot-blue {
-  background: var(--mox-blue);
-}
-
-.mox-dot-emerald {
-  background: var(--mox-emerald);
-}
-
-.mox-muted {
+/* Collapsed Final pill, shown in place of the panel. */
+.mox-final-pill {
+  position: absolute;
+  right: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: auto;
+  border-radius: 8px;
+  padding: 4px 10px;
   font-family: var(--mox-font-mono);
   font-size: 11px;
-  color: var(--mox-muted);
+  cursor: pointer;
 }
