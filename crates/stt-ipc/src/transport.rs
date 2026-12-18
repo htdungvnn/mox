@@ -210,6 +210,7 @@ pub type Connection = std::os::unix::net::UnixStream;
 pub type Listener = std::os::unix::net::UnixListener;
 
 /// Apply a read timeout to a connection (bounds every blocking read).
+#[cfg(unix)]
 pub fn set_read_timeout(
     connection: &Connection,
     timeout: Option<std::time::Duration>,
@@ -218,6 +219,7 @@ pub fn set_read_timeout(
 }
 
 /// Apply a write timeout to a connection (bounds every blocking write).
+#[cfg(unix)]
 pub fn set_write_timeout(
     connection: &Connection,
     timeout: Option<std::time::Duration>,
