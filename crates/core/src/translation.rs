@@ -198,10 +198,7 @@ mod tests {
     #[test]
     fn target_language_defaults_to_vietnamese_and_is_settable() {
         let request = TranslationRequest::instant(SegmentId::FIRST, "hi");
-        assert_eq!(
-            request.target_language,
-            TranslationLanguage::Vietnamese
-        );
+        assert_eq!(request.target_language, TranslationLanguage::Vietnamese);
         let request = request.with_target(TranslationLanguage::Japanese);
         assert_eq!(request.target_language, TranslationLanguage::Japanese);
     }

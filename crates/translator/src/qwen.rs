@@ -422,9 +422,8 @@ fn sampler_for(params: &QwenParams) -> LlamaSampler {
 fn render_prompt(model: &LlamaModel, request: &TranslationRequest, retry: bool) -> String {
     let target = request.target_language;
     let label = crate::target_label(target);
-    let correction = format!(
-        "\nYour previous reply was not {label}. Reply with the {label} translation only."
-    );
+    let correction =
+        format!("\nYour previous reply was not {label}. Reply with the {label} translation only.");
     let mut fallback = build_prompt(request);
     if retry {
         fallback.push_str(&correction);

@@ -28,7 +28,7 @@ use mox_core::{
     AudioFrame, SampleRate,
 };
 use mox_stt_ipc::{
-    transport::{self, Connection, TransportError},
+    transport::{self, Connection, FrameWriter, TransportError},
     versions_compatible, AudioFrameMsg, ClientMessage, Envelope, Hello, HelperErrorKind,
     HelperMessage, TranscriptMsg, DEFAULT_HEARTBEAT, DEFAULT_HEARTBEAT_TIMEOUT,
     DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_STARTUP_TIMEOUT, MAX_AUDIO_SAMPLES, PROTOCOL_VERSION,
@@ -115,6 +115,10 @@ pub enum HelperEvent {
 pub struct SttHelperProcess {
     child: Child,
     stream: Connection,
+    /// Single serialized writer shared by the session and the heartbeat
+    /// thread: concurrent `write_all`s on cloned handles would interleave
+    /// frames and corrupt the stream.
+    writer: FrameWriter<Connection>,
     socket: PathBuf,
     socket_dir: PathBuf,
     events: mpsc::Receiver<HelperEvent>,
@@ -243,9 +247,15 @@ impl SttHelperProcess {
                 });
             }
         };
+        let writer = FrameWriter::new(
+            stream
+                .try_clone()
+                .map_err(|error| HelperError::Transport(error.to_string()))?,
+        );
         let mut process = Self {
             child,
             stream,
+            writer,
             socket,
             socket_dir: paths.socket_dir.clone(),
             events: mpsc::channel().1,
@@ -266,16 +276,15 @@ impl SttHelperProcess {
                 ),
             )
             .map_err(|error| HelperError::Transport(error.to_string()))?;
-            transport::write_envelope(
-                &mut process.stream,
-                &Envelope::client(ClientMessage::Hello(Hello {
+            process
+                .writer
+                .write_envelope(&Envelope::client(ClientMessage::Hello(Hello {
                     protocol_version: PROTOCOL_VERSION,
                     auth_token: token,
                     language: recognition_language(language.clone()),
                     heartbeat_ms: DEFAULT_HEARTBEAT.as_millis() as u64,
-                })),
-            )
-            .map_err(|error| HelperError::Transport(error.to_string()))?;
+                })))
+                .map_err(|error| HelperError::Transport(error.to_string()))?;
             loop {
                 match transport::read_envelope(&mut process.stream) {
                     Ok(Envelope::Helper(HelperMessage::HelloAck {
@@ -310,13 +319,12 @@ impl SttHelperProcess {
         }
 
         // Load the model and wait for ModelReady before streaming audio.
-        transport::write_envelope(
-            &mut process.stream,
-            &Envelope::client(ClientMessage::InitializeModel {
+        process
+            .writer
+            .write_envelope(&Envelope::client(ClientMessage::InitializeModel {
                 model_path: model_path.to_string_lossy().into_owned(),
-            }),
-        )
-        .map_err(|error| HelperError::Transport(error.to_string()))?;
+            }))
+            .map_err(|error| HelperError::Transport(error.to_string()))?;
         transport::set_read_timeout(
             &process.stream,
             Some(
@@ -364,16 +372,15 @@ impl SttHelperProcess {
                 .map_err(|error| HelperError::Spawn(error.to_string()))?,
         );
         // Heartbeats keep the helper's read timeout from expiring while the
-        // main process is idle (e.g. capture paused).
-        let heartbeat_stream = process
-            .stream
-            .try_clone()
-            .map_err(|error| HelperError::Transport(error.to_string()))?;
+        // main process is idle (e.g. capture paused). They share the one
+        // serialized writer with the session, so a heartbeat can never land
+        // inside an audio frame.
+        let heartbeat_writer = process.writer.clone();
         let closed = Arc::clone(&process.closed);
         process.heartbeat = Some(
             thread::Builder::new()
                 .name("mox-stt-helper-heartbeat".into())
-                .spawn(move || heartbeat_loop(heartbeat_stream, closed))
+                .spawn(move || heartbeat_loop(heartbeat_writer, closed))
                 .map_err(|error| HelperError::Spawn(error.to_string()))?,
         );
         process.events = events;
@@ -429,7 +436,8 @@ impl SttHelperProcess {
     }
 
     fn send(&mut self, message: &ClientMessage) -> Result<(), HelperError> {
-        transport::write_envelope(&mut self.stream, &Envelope::client(message.clone()))
+        self.writer
+            .write_envelope(&Envelope::client(message.clone()))
             .map_err(|error| HelperError::Transport(error.to_string()))
     }
 
@@ -453,8 +461,9 @@ impl SttHelperProcess {
     /// Graceful shutdown: ask the helper to exit, wait, then force-kill.
     pub fn shutdown(mut self) {
         self.closed.store(true, Ordering::SeqCst);
-        let _ =
-            transport::write_envelope(&mut self.stream, &Envelope::client(ClientMessage::Shutdown));
+        let _ = self
+            .writer
+            .write_envelope(&Envelope::client(ClientMessage::Shutdown));
         // Closing stdin also tells the helper its parent is gone.
         drop(self.child.stdin.take());
         let deadline = Instant::now() + DEFAULT_SHUTDOWN_TIMEOUT;
@@ -564,7 +573,7 @@ fn segment(transcript: TranscriptMsg) -> SpeechSegment {
     }
 }
 
-fn heartbeat_loop(mut stream: Connection, closed: Arc<AtomicBool>) {
+fn heartbeat_loop(writer: FrameWriter<Connection>, closed: Arc<AtomicBool>) {
     let mut sequence = 0u64;
     while !closed.load(Ordering::SeqCst) {
         thread::sleep(DEFAULT_HEARTBEAT);
@@ -572,11 +581,9 @@ fn heartbeat_loop(mut stream: Connection, closed: Arc<AtomicBool>) {
             break;
         }
         sequence += 1;
-        if transport::write_envelope(
-            &mut stream,
-            &Envelope::client(ClientMessage::Heartbeat { sequence }),
-        )
-        .is_err()
+        if writer
+            .write_envelope(&Envelope::client(ClientMessage::Heartbeat { sequence }))
+            .is_err()
         {
             break;
         }

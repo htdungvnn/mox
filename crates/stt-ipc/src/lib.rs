@@ -257,7 +257,12 @@ pub fn decode_payload(bytes: &[u8]) -> Result<Envelope, FrameError> {
             max: MAX_FRAME_BYTES,
         });
     }
-    serde_json::from_slice(bytes).map_err(|error| FrameError::Decode(error.to_string()))
+    serde_json::from_slice(bytes).map_err(|error| {
+        // Include the payload size so a truncated or interleaved frame is
+        // distinguishable from a protocol-level field mismatch: the serde
+        // "line 1 column N" is relative to this payload only.
+        FrameError::Decode(format!("{error} (payload was {} bytes)", bytes.len()))
+    })
 }
 
 /// Read the length prefix of a frame.

@@ -186,7 +186,10 @@ mod tests {
             TranslationLanguage::default(),
             TranslationLanguage::Vietnamese
         );
-        assert_eq!(TranslationLanguage::default().language(), Language::Vietnamese);
+        assert_eq!(
+            TranslationLanguage::default().language(),
+            Language::Vietnamese
+        );
         assert_eq!(TranslationLanguage::ALL[0], TranslationLanguage::Vietnamese);
     }
 

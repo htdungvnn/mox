@@ -19,9 +19,10 @@
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
-use crate::{decode_payload, encode_frame, frame_length, Envelope, FrameError, MAX_FRAME_BYTES};
+use crate::{decode_payload, encode_frame, frame_length, Envelope, FrameError};
 
 /// Best-effort restriction of a directory/file to the current user.
 pub fn restrict_permissions(path: &Path, mode: u32) -> io::Result<()> {
@@ -94,36 +95,124 @@ pub enum TransportError {
     Frame(#[from] FrameError),
     #[error("the IPC peer closed the connection")]
     Closed,
+    #[error("the IPC message was truncated: expected {expected} bytes, received {received}")]
+    Truncated { expected: usize, received: usize },
     #[error("the IPC message took too long to arrive")]
     Timeout,
 }
 
 /// Read one length-prefixed envelope.
+///
+/// The 4-byte big-endian length is validated against [`MAX_FRAME_BYTES`]
+/// *before* the payload buffer is allocated, so a corrupt or hostile prefix
+/// can never trigger a huge allocation. A clean EOF before the first byte is
+/// reported as [`TransportError::Closed`]; EOF in the middle of a prefix or
+/// payload is a [`TransportError::Truncated`].
 pub fn read_envelope<R: Read + ?Sized>(reader: &mut R) -> Result<Envelope, TransportError> {
     let mut prefix = [0u8; 4];
-    read_exact(reader, &mut prefix)?;
+    read_prefix(reader, &mut prefix)?;
     let len = frame_length(prefix)?;
-    debug_assert!(len <= MAX_FRAME_BYTES);
     let mut payload = vec![0u8; len];
-    read_exact(reader, &mut payload)?;
+    read_payload(reader, &mut payload, len)?;
     Ok(decode_payload(&payload)?)
 }
 
 /// Write one length-prefixed envelope and flush it.
+///
+/// A single call is atomic with respect to other writers only when the
+/// underlying stream is shared through one [`FrameWriter`]; see its docs.
 pub fn write_envelope<W: Write + ?Sized>(
     writer: &mut W,
     envelope: &Envelope,
 ) -> Result<(), TransportError> {
     let frame = encode_frame(envelope)?;
+    // `write_all` loops over partial writes, so a short kernel write is
+    // completed rather than truncating the frame.
     writer.write_all(&frame)?;
     writer.flush()?;
     Ok(())
 }
 
-fn read_exact<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> Result<(), TransportError> {
-    match reader.read_exact(buf) {
+/// Serialized writer for one socket shared by several threads.
+///
+/// The socket is cloned once per participant, but every clone refers to the
+/// *same* kernel stream. `write_all` on a large frame can be split across
+/// several kernel writes, so two threads writing concurrently interleave
+/// their bytes and corrupt the length-prefixed framing (the reader then sees
+/// one declared length followed by a mix of two JSON payloads and fails with
+/// a JSON syntax error). Holding this lock for the whole frame guarantees
+/// each frame is contiguous on the wire.
+pub struct FrameWriter<W: Write> {
+    inner: std::sync::Arc<Mutex<W>>,
+}
+
+impl<W: Write> Clone for FrameWriter<W> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: std::sync::Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<W: Write> FrameWriter<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            inner: std::sync::Arc::new(Mutex::new(writer)),
+        }
+    }
+
+    /// Write one complete frame while holding the lock.
+    pub fn write_envelope(&self, envelope: &Envelope) -> Result<(), TransportError> {
+        let frame = encode_frame(envelope)?;
+        // A poisoned lock means another writer panicked mid-frame; the
+        // stream may hold a partial frame, so refuse rather than interleave.
+        let mut writer = self
+            .inner
+            .lock()
+            .map_err(|_| TransportError::Io(io::Error::other("IPC writer lock poisoned")))?;
+        writer.write_all(&frame)?;
+        writer.flush()?;
+        Ok(())
+    }
+}
+
+/// Read exactly the length prefix, distinguishing clean EOF from truncation.
+fn read_prefix<R: Read + ?Sized>(
+    reader: &mut R,
+    prefix: &mut [u8; 4],
+) -> Result<(), TransportError> {
+    let mut filled = 0;
+    while filled < prefix.len() {
+        match reader.read(&mut prefix[filled..]) {
+            Ok(0) if filled == 0 => return Err(TransportError::Closed),
+            Ok(0) => {
+                return Err(TransportError::Truncated {
+                    expected: 4,
+                    received: filled,
+                })
+            }
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(TransportError::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+/// Read exactly `payload.len()` bytes, reporting a truncated frame on EOF.
+fn read_payload<R: Read + ?Sized>(
+    reader: &mut R,
+    payload: &mut [u8],
+    declared: usize,
+) -> Result<(), TransportError> {
+    match reader.read_exact(payload) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Err(TransportError::Closed),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            Err(TransportError::Truncated {
+                expected: declared,
+                received: 0,
+            })
+        }
         Err(error) => Err(TransportError::Io(error)),
     }
 }
@@ -523,5 +612,236 @@ mod tests {
         drop(b);
         let mut a = a;
         assert!(matches!(read_envelope(&mut a), Err(TransportError::Closed)));
+    }
+
+    fn audio(sequence: u64, samples: usize) -> Envelope {
+        Envelope::client(ClientMessage::Audio(crate::AudioFrameMsg {
+            sequence,
+            start_ms: sequence * 100,
+            sample_rate: 16_000,
+            samples: vec![0.25; samples],
+        }))
+    }
+
+    fn envelope(sequence: u64) -> Envelope {
+        Envelope::client(ClientMessage::Heartbeat { sequence })
+    }
+
+    /// A reader that returns at most `chunk` bytes per call, like a socket
+    /// that delivers a frame in pieces.
+    struct TrickleReader<'a> {
+        data: &'a [u8],
+        chunk: usize,
+    }
+
+    impl std::io::Read for TrickleReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let take = buf.len().min(self.chunk).min(self.data.len());
+            buf[..take].copy_from_slice(&self.data[..take]);
+            self.data = &self.data[take..];
+            Ok(take)
+        }
+    }
+
+    /// A writer that accepts at most `chunk` bytes per call, like a socket
+    /// whose buffer is full.
+    struct TrickleWriter {
+        written: Vec<u8>,
+        chunk: usize,
+    }
+
+    impl std::io::Write for TrickleWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let take = buf.len().min(self.chunk);
+            self.written.extend_from_slice(&buf[..take]);
+            Ok(take)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn partial_reads_reassemble_a_frame() {
+        let frame = encode_frame(&audio(3, 512)).expect("frame");
+        let mut reader = TrickleReader {
+            data: &frame,
+            chunk: 7,
+        };
+        assert_eq!(read_envelope(&mut reader).expect("read"), audio(3, 512));
+    }
+
+    #[test]
+    fn partial_writes_complete_the_frame() {
+        let mut writer = TrickleWriter {
+            written: Vec::new(),
+            chunk: 5,
+        };
+        write_envelope(&mut writer, &audio(9, 64)).expect("write");
+        let expected = encode_frame(&audio(9, 64)).expect("frame");
+        assert_eq!(writer.written, expected);
+    }
+
+    #[test]
+    fn truncated_prefix_is_reported() {
+        let frame = encode_frame(&envelope(1)).expect("frame");
+        let mut reader = TrickleReader {
+            data: &frame[..2],
+            chunk: 8,
+        };
+        assert!(matches!(
+            read_envelope(&mut reader),
+            Err(TransportError::Truncated { expected: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn truncated_payload_is_reported() {
+        let frame = encode_frame(&audio(1, 256)).expect("frame");
+        let cut = frame.len() - 10;
+        let mut reader = TrickleReader {
+            data: &frame[..cut],
+            chunk: 11,
+        };
+        assert!(matches!(
+            read_envelope(&mut reader),
+            Err(TransportError::Truncated { .. })
+        ));
+    }
+
+    #[test]
+    fn malformed_json_fails_without_panicking() {
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&9u32.to_be_bytes());
+        framed.extend_from_slice(b"not json!");
+        let mut reader = TrickleReader {
+            data: &framed,
+            chunk: 3,
+        };
+        assert!(matches!(
+            read_envelope(&mut reader),
+            Err(TransportError::Frame(FrameError::Decode(_)))
+        ));
+    }
+
+    #[test]
+    fn oversized_declared_length_is_rejected_before_allocating() {
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&u32::MAX.to_be_bytes());
+        let mut reader = TrickleReader {
+            data: &framed,
+            chunk: 4,
+        };
+        assert!(matches!(
+            read_envelope(&mut reader),
+            Err(TransportError::Frame(FrameError::TooLarge { .. }))
+        ));
+    }
+
+    #[test]
+    fn multiple_sequential_frames_decode_in_order() {
+        let mut stream = Vec::new();
+        for sequence in 0..5 {
+            stream.extend_from_slice(&encode_frame(&envelope(sequence)).expect("frame"));
+        }
+        let mut reader = TrickleReader {
+            data: &stream,
+            chunk: 13,
+        };
+        for sequence in 0..5 {
+            assert_eq!(
+                read_envelope(&mut reader).expect("read"),
+                envelope(sequence)
+            );
+        }
+    }
+
+    #[test]
+    fn large_valid_payload_roundtrips() {
+        // ~800 KB of JSON stays under the 1 MB frame limit and exercises
+        // multi-write framing.
+        let envelope = audio(0, 200_000);
+        let frame = encode_frame(&envelope).expect("frame");
+        assert!(frame.len() > 512 * 1024);
+        let mut reader = TrickleReader {
+            data: &frame,
+            chunk: 4096,
+        };
+        assert_eq!(read_envelope(&mut reader).expect("read"), envelope);
+    }
+
+    #[test]
+    fn concurrent_writers_never_interleave_frames() {
+        // The original bug: two threads writing full envelopes on cloned
+        // handles to one stream produced a mixed payload that the JSON
+        // decoder rejected. `FrameWriter` serializes whole frames.
+        let (local, mut peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let writer = FrameWriter::new(local.try_clone().expect("clone"));
+        let messages = 200u64;
+        let large = audio(0, 4_000);
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let writer = writer.clone();
+                let large = large.clone();
+                std::thread::spawn(move || {
+                    for sequence in 0..messages {
+                        writer
+                            .write_envelope(&Envelope::client(ClientMessage::Heartbeat {
+                                sequence,
+                            }))
+                            .expect("heartbeat");
+                        writer.write_envelope(&large).expect("audio");
+                    }
+                })
+            })
+            .collect();
+
+        let reader = std::thread::spawn(move || {
+            let mut decoded = 0u64;
+            // The peer closes after all writers finish; every frame must
+            // decode cleanly, so a decode error fails the test immediately.
+            loop {
+                match read_envelope(&mut peer) {
+                    Ok(_) => decoded += 1,
+                    Err(TransportError::Closed) => return decoded,
+                    Err(error) => panic!("frame {decoded} failed: {error}"),
+                }
+            }
+        });
+        for thread in threads {
+            thread.join().expect("writer");
+        }
+        drop(writer);
+        // Close the last handle so the reader sees EOF.
+        drop(local);
+        let decoded = reader.join().expect("reader");
+        assert_eq!(decoded, 2 * 2 * messages);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unexpected_disconnect_mid_frame_is_a_truncation() {
+        let (mut local, mut peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let frame = encode_frame(&audio(0, 100)).expect("frame");
+        std::io::Write::write_all(&mut peer, &frame[..frame.len() / 2]).expect("partial");
+        drop(peer);
+        assert!(matches!(
+            read_envelope(&mut local),
+            Err(TransportError::Truncated { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_writer_emits_the_exact_frame_bytes() {
+        // The lock must not change the wire format: one frame through the
+        // shared writer equals `encode_frame` byte for byte.
+        let (local, mut peer) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let writer = FrameWriter::new(local);
+        writer.write_envelope(&envelope(7)).expect("write");
+        let expected = encode_frame(&envelope(7)).expect("frame");
+        let mut received = vec![0u8; expected.len()];
+        std::io::Read::read_exact(&mut peer, &mut received).expect("read");
+        assert_eq!(received, expected);
     }
 }

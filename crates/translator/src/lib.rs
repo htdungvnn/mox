@@ -90,9 +90,7 @@ pub fn build_prompt(request: &TranslationRequest) -> String {
         mox_core::translation::TranslationPurpose::Instant => {
             "Produce a concise provisional subtitle."
         }
-        mox_core::translation::TranslationPurpose::Final => {
-            "Produce the final natural subtitle."
-        }
+        mox_core::translation::TranslationPurpose::Final => "Produce the final natural subtitle.",
     });
     prompt
 }

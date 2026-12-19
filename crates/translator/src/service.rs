@@ -17,7 +17,7 @@ use std::{
 
 use mox_core::{
     ids::{Revision, SegmentId, SessionId},
-    language::Language,
+    language::{Language, TranslationLanguage},
     pipeline::SubtitleAssembler,
     subtitle::SubtitleEvent,
     translation::{TranslationContext, TranslationOutput, TranslationRequest},
@@ -151,7 +151,9 @@ impl<E: TranslatorEngine> SubtitleService<E> {
 
     /// Queue a recognized transcript for translation.
     ///
-    /// The request revision is returned; it identifies this submission for
+    /// `target` is the output language selected by the user; it is attached
+    /// to every request so the prompt and the output validation agree. The
+    /// request revision is returned; it identifies this submission for
     /// staleness checks.
     pub fn submit(
         &mut self,
@@ -160,6 +162,7 @@ impl<E: TranslatorEngine> SubtitleService<E> {
         start: Duration,
         end: Duration,
         language: Option<Language>,
+        target: TranslationLanguage,
         text: impl Into<String>,
     ) -> Revision {
         let text = text.into();
@@ -173,6 +176,7 @@ impl<E: TranslatorEngine> SubtitleService<E> {
             segment_id,
             purpose,
             source_language: language,
+            target_language: target,
             text,
             start,
             end,

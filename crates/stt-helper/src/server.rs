@@ -456,7 +456,10 @@ fn serve(
                     {
                         return ReaderExit::TimedOut;
                     }
-                    Err(error) => return ReaderExit::Failed(error),
+                    Err(error) => {
+                        eprintln!("mox-stt-helper: IPC read failed: {error}");
+                        return ReaderExit::Failed(error);
+                    }
                 }
             }
         })
