@@ -17,6 +17,7 @@
 
 pub mod assets;
 pub mod components;
+pub mod diagnostics;
 pub mod models;
 pub mod runtime;
 pub mod setup_window;

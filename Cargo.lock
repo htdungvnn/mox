@@ -3087,6 +3087,7 @@ name = "mox-ui"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "jiff",
  "mox-core",
  "mox-local-bridge",
  "mox-models",

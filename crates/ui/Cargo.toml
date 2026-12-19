@@ -16,6 +16,7 @@ mox-stt-ipc.workspace = true
 mox-translator.workspace = true
 gpui.workspace = true
 thiserror.workspace = true
+jiff.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

@@ -48,7 +48,10 @@ use mox_platform_macos::{
 };
 use mox_translator::{ServiceConfig, ServiceStats, SubtitleService};
 
-use crate::stt_helper::{HelperError, HelperEvent, HelperPaths, HelperState, SttHelperProcess};
+use crate::{
+    diagnostics::{Component, LogSink, Severity},
+    stt_helper::{HelperError, HelperEvent, HelperPaths, HelperState, SttHelperProcess},
+};
 
 /// Capacity of the capture -> speech worker queue, in 16 kHz frames.
 const SPEECH_QUEUE_CAPACITY: usize = 64;
@@ -426,6 +429,8 @@ struct WorkerContext {
     /// Why the worker exited, for an actionable error instead of a generic
     /// "the speech worker stopped".
     exit_reason: Arc<std::sync::Mutex<Option<String>>>,
+    /// Structured event log shared with the UI.
+    logs: LogSink,
 }
 
 impl WorkerContext {
@@ -440,7 +445,26 @@ impl WorkerContext {
         if self.seen_segments.insert(segment.segment_id) {
             self.metrics.segments.fetch_add(1, Ordering::Relaxed);
         }
+        self.logs.log(
+            Severity::Info,
+            Component::Stt,
+            Some(segment.segment_id.get()),
+            format!(
+                "transcript {} ({} chars)",
+                match segment.kind {
+                    SpeechSegmentKind::Partial => "partial",
+                    SpeechSegmentKind::Final => "final",
+                },
+                segment.text.chars().count()
+            ),
+        );
         if segment.text.is_empty() {
+            self.logs.log(
+                Severity::Warning,
+                Component::Stt,
+                Some(segment.segment_id.get()),
+                "whisper returned empty text; nothing to publish",
+            );
             self.status.set(SttState::Listening);
             return;
         }
@@ -501,7 +525,39 @@ impl WorkerContext {
         if let Ok(mut stats) = self.translation_stats.lock() {
             *stats = translator.stats();
         }
+        if published.is_empty() {
+            // The queued work was skipped (stale or failed) and drain()
+            // reports neither: surface it instead of silently losing a final.
+            let stats = translator.stats();
+            self.logs.log(
+                Severity::Warning,
+                Component::Qwen,
+                Some(segment.segment_id.get()),
+                format!(
+                    "{} produced no subtitle (stale={} failed={})",
+                    match kind {
+                        SpeechSegmentKind::Partial => "instant translation",
+                        SpeechSegmentKind::Final => "final translation",
+                    },
+                    stats.stale_rejected,
+                    stats.failed,
+                ),
+            );
+        }
         for event in published {
+            self.logs.log(
+                Severity::Info,
+                Component::Qwen,
+                Some(event.segment_id.get()),
+                format!(
+                    "translation {} ({} chars)",
+                    match event.stage {
+                        mox_core::SubtitleStage::Instant => "instant",
+                        mox_core::SubtitleStage::Final => "final",
+                    },
+                    event.vietnamese.chars().count()
+                ),
+            );
             self.publish(event);
         }
         self.status.set(SttState::Listening);
@@ -526,6 +582,12 @@ impl WorkerContext {
             if let Some(entry) = FinalTranscriptEntry::from_event(&event) {
                 if let Err(error) = history.append(&entry) {
                     eprintln!("[mox-speech] history append failed: {error}");
+                    self.logs.log(
+                        Severity::Error,
+                        Component::System,
+                        Some(event.segment_id.get()),
+                        format!("transcript history append failed: {error}"),
+                    );
                 }
             }
         }
@@ -589,13 +651,41 @@ impl WorkerContext {
                     let result = self.helper.send_audio(&frame);
                     self.metrics.audio_backlog.fetch_sub(1, Ordering::Relaxed);
                     match result {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            // One line per ~2 s of audio: enough to see the
+                            // pipeline moving without flooding the console.
+                            let frames = self
+                                .metrics
+                                .audio_frames
+                                .fetch_add(1, Ordering::Relaxed)
+                                + 1;
+                            if frames % 25 == 0 {
+                                self.logs.log(
+                                    Severity::Info,
+                                    Component::Ipc,
+                                    None,
+                                    format!("forwarded {frames} audio frames to STT helper"),
+                                );
+                            }
+                        }
                         Err(HelperError::AudioDropped) => {
                             // The helper is not keeping up with this block;
                             // the audio is lost, so it is counted, not retried.
                             self.metrics.audio_dropped.fetch_add(1, Ordering::Relaxed);
+                            self.logs.log(
+                                Severity::Warning,
+                                Component::Ipc,
+                                None,
+                                "audio block dropped: STT helper is not keeping up",
+                            );
                         }
                         Err(error) => {
+                            self.logs.log(
+                                Severity::Error,
+                                Component::Ipc,
+                                None,
+                                format!("sending audio to STT helper failed: {error}"),
+                            );
                             self.fail(&error.to_string());
                             break;
                         }
@@ -622,6 +712,12 @@ impl WorkerContext {
             if last_liveness.elapsed() >= HELPER_LIVENESS_INTERVAL {
                 last_liveness = Instant::now();
                 if !self.helper.is_alive() {
+                    self.logs.log(
+                        Severity::Error,
+                        Component::Ipc,
+                        None,
+                        "STT helper process is gone",
+                    );
                     self.record_exit_reason();
                     self.fail("the STT helper process exited unexpectedly");
                     break;
@@ -660,6 +756,16 @@ impl WorkerContext {
             }
             HelperEvent::SpeechActivity { active } => {
                 self.status.set_speech(active);
+                self.logs.log(
+                    Severity::Info,
+                    Component::Vad,
+                    None,
+                    if active {
+                        "speech detected"
+                    } else {
+                        "speech ended"
+                    },
+                );
                 if active {
                     self.status.set(SttState::Speech);
                 } else if matches!(self.status.get(), SttState::Speech | SttState::Transcribing) {
@@ -668,6 +774,12 @@ impl WorkerContext {
                 true
             }
             HelperEvent::Error { message, fatal, .. } => {
+                self.logs.log(
+                    if fatal { Severity::Error } else { Severity::Warning },
+                    Component::Stt,
+                    None,
+                    format!("STT helper error: {message}"),
+                );
                 if fatal {
                     self.fail(&message);
                     false
@@ -676,7 +788,15 @@ impl WorkerContext {
                     true
                 }
             }
-            HelperEvent::Exited => false,
+            HelperEvent::Exited => {
+                self.logs.log(
+                    Severity::Error,
+                    Component::Ipc,
+                    None,
+                    "STT helper closed the connection",
+                );
+                false
+            }
         }
     }
 
@@ -759,6 +879,14 @@ pub struct Runtime {
     capture_retry_at: Option<Instant>,
     /// Consecutive capture start failures, for a bounded backoff.
     capture_failures: u32,
+    /// Structured event log shared with the Live Diagnostics screen.
+    logs: LogSink,
+    /// Current session id, for tagging log entries.
+    session_tag: Option<String>,
+    /// Last browser status logged, so transitions are logged once.
+    last_browser_logged: Option<u8>,
+    /// Last (paired clients, dropped events) logged for the bridge.
+    last_bridge_logged: Option<(u8, u8)>,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -811,7 +939,16 @@ impl Runtime {
             input_device_unavailable: None,
             capture_retry_at: None,
             capture_failures: 0,
+            logs: LogSink::new(),
+            session_tag: None,
+            last_browser_logged: None,
+            last_bridge_logged: None,
         }
+    }
+
+    /// The structured event log (shared with the Live Diagnostics screen).
+    pub fn logs(&self) -> &LogSink {
+        &self.logs
     }
 
     /// Apply persisted settings (audio source, languages, model choices) and
@@ -1033,6 +1170,61 @@ impl Runtime {
         self.bridge.as_ref().map(BridgeServer::status)
     }
 
+    /// Log bridge/extension transitions exactly once (called from the UI
+    /// tick, which runs while a session is live).
+    pub fn log_connection_changes(&mut self) {
+        let browser = self.browser_status();
+        let bridge = self.bridge_status();
+        let (browser_key, bridge_key) = (
+            browser as u8,
+            bridge.as_ref().map(|status| {
+                (
+                    status.paired_clients.min(u8::MAX as usize) as u8,
+                    status.dropped_events.min(u64::from(u8::MAX)) as u8,
+                )
+            }),
+        );
+        if let Some(previous) = self.last_browser_logged {
+            if previous != browser_key {
+                self.logs.log(
+                    if browser.is_connected() {
+                        Severity::Info
+                    } else {
+                        Severity::Warning
+                    },
+                    Component::Extension,
+                    None,
+                    format!("extension connection: {}", browser.label()),
+                );
+            }
+        }
+        self.last_browser_logged = Some(browser_key);
+        if let Some((clients, dropped)) = bridge_key {
+            if let Some((last_clients, last_dropped)) = self.last_bridge_logged {
+                if clients != last_clients {
+                    self.logs.log(
+                        Severity::Info,
+                        Component::Bridge,
+                        None,
+                        format!("bridge clients: {clients} paired"),
+                    );
+                }
+                if dropped != last_dropped {
+                    self.logs.log(
+                        Severity::Warning,
+                        Component::Bridge,
+                        None,
+                        format!(
+                            "{} subtitle events dropped (slow or disconnected extension)",
+                            u64::from(dropped) - u64::from(last_dropped)
+                        ),
+                    );
+                }
+            }
+            self.last_bridge_logged = Some((clients, dropped));
+        }
+    }
+
     pub fn pairing_code(&self) -> Option<String> {
         self.bridge.as_ref().map(BridgeServer::pairing_code)
     }
@@ -1222,6 +1414,14 @@ impl Runtime {
         }
         self.last_error = None;
         let id = Self::new_session_id();
+        self.session_tag = Some(id.as_str().to_owned());
+        self.logs.begin_session(id.as_str());
+        self.logs.log(
+            Severity::Info,
+            Component::System,
+            None,
+            "translation session starting",
+        );
         let mut session = TranslationSession::start(id.clone())
             .map_err(|error| RuntimeError::Session(error.to_string()))?;
 
@@ -1240,8 +1440,20 @@ impl Runtime {
                 session.set_browser(BrowserConnectionStatus::Disconnected);
                 let _ = session.mark_running();
                 self.bridge = Some(bridge);
+                self.logs.log(
+                    Severity::Info,
+                    Component::Bridge,
+                    None,
+                    format!("bridge listening on ws://{address}"),
+                );
             }
             Err(error) => {
+                self.logs.log(
+                    Severity::Error,
+                    Component::Bridge,
+                    None,
+                    format!("bridge failed to start: {error}"),
+                );
                 session.fail(error.to_string());
                 self.session = Some(session);
                 return Err(RuntimeError::Bridge(error.to_string()));
@@ -1290,6 +1502,12 @@ impl Runtime {
             RuntimeError::Stt("no whisper model found (expected stt/*.bin)".to_owned())
         })?;
         self.stt_status.set(SttState::Starting);
+        self.logs.log(
+            Severity::Info,
+            Component::Stt,
+            None,
+            format!("loading whisper model {}", model_path.display()),
+        );
         // Whisper inference lives in the helper process: this binary never
         // links whisper.cpp, so its ggml can never collide with llama.cpp's.
         let helper = match SttHelperProcess::start(
@@ -1301,10 +1519,22 @@ impl Runtime {
             Err(error) => {
                 self.stt_status.set(SttState::Failed);
                 self.last_error = Some(error.to_string());
+                self.logs.log(
+                    Severity::Error,
+                    Component::Stt,
+                    None,
+                    format!("STT helper failed to start: {error}"),
+                );
                 return Err(RuntimeError::Stt(error.to_string()));
             }
         };
         self.stt_status.set(SttState::Listening);
+        self.logs.log(
+            Severity::Info,
+            Component::Ipc,
+            None,
+            "STT helper connected and model ready",
+        );
 
         // Translation is optional: without a Qwen GGUF the pipeline still
         // runs and publishes source text, and the snapshot reports the
@@ -1349,6 +1579,7 @@ impl Runtime {
             stage_timings: std::collections::HashMap::new(),
             seen_segments: std::collections::HashSet::new(),
             exit_reason: Arc::clone(&worker_exit_reason),
+            logs: self.logs.clone(),
         };
         let worker_stop = Arc::clone(&stop);
         let handle = thread::Builder::new()
@@ -1413,10 +1644,26 @@ impl Runtime {
         match start_capture(backend, self.capture_source, device.as_deref(), sink) {
             Ok(active) => {
                 self.active_capture = Some(active);
+                self.logs.log(
+                    Severity::Info,
+                    Component::Audio,
+                    None,
+                    format!(
+                        "capture started ({} · {})",
+                        self.capture_source.label(),
+                        mox_platform_macos::platform_name()
+                    ),
+                );
                 Ok(())
             }
             Err(error) => {
                 self.last_error = Some(error.to_string());
+                self.logs.log(
+                    Severity::Error,
+                    Component::Audio,
+                    None,
+                    format!("capture failed to start: {error}"),
+                );
                 // Keep the session Running and the worker alive: the failure
                 // is usually transient (ScreenCaptureKit can report no display
                 // right after launch), so retry with a bounded backoff instead
@@ -1493,6 +1740,12 @@ impl Runtime {
             if let Err(error) = active.stop() {
                 self.last_error = Some(error.to_string());
             }
+            self.logs.log(
+                Severity::Info,
+                Component::Audio,
+                None,
+                "capture stopped",
+            );
         }
         self.level.store(0.0);
     }
@@ -1500,6 +1753,12 @@ impl Runtime {
     /// Stop the speech worker, flushing the trailing segment first.
     pub fn stop_stt(&mut self) {
         if let Some(worker) = self.worker.take() {
+            self.logs.log(
+                Severity::Info,
+                Component::Ipc,
+                None,
+                "stopping STT worker and helper",
+            );
             worker.stop();
         }
         self.stt_status.set_speech(false);
@@ -1551,6 +1810,14 @@ impl Runtime {
             let _ = session.stop();
             session.set_browser(BrowserConnectionStatus::Disconnected);
         }
+        self.logs.log(
+            Severity::Info,
+            Component::System,
+            None,
+            "translation session stopped",
+        );
+        self.logs.end_session();
+        self.session_tag = None;
         self.session = None;
     }
 

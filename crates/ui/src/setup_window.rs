@@ -29,6 +29,7 @@ pub enum Overlay {
     Settings,
     History,
     FirstRun,
+    Diagnostics,
 }
 
 gpui::actions!(mox, [ToggleTranslation]);
@@ -128,6 +129,16 @@ pub struct SetupWindow {
     copied: Option<CopiedValue>,
     /// Deadline for clearing the "Copied!" feedback.
     copied_until: Option<std::time::Instant>,
+    /// Live Diagnostics console state (filters, auto-scroll, notice).
+    diagnostics: crate::diagnostics::ConsoleState,
+    /// Per-component pipeline status derived from the log stream.
+    monitor: crate::diagnostics::PipelineMonitor,
+    /// Log generation last rendered, so the screen repaints only on change.
+    diagnostics_generation: u64,
+    /// Item count currently registered with the log list.
+    diagnostics_items: usize,
+    /// Virtualized log list state (follows the tail when auto-scroll is on).
+    diagnostics_list: gpui::ListState,
 }
 
 /// Connection values that can be copied to the clipboard.
@@ -153,6 +164,11 @@ impl SetupWindow {
             pairing_expires_in: None,
             copied: None,
             copied_until: None,
+            diagnostics: crate::diagnostics::ConsoleState::default(),
+            monitor: crate::diagnostics::PipelineMonitor::new(),
+            diagnostics_generation: 0,
+            diagnostics_items: 0,
+            diagnostics_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(512.)),
         }
     }
 
@@ -290,6 +306,53 @@ impl SetupWindow {
         &self.model
     }
 
+    /// Refresh the diagnostics monitor and keep the virtualized log list in
+    /// sync with the (filtered) entries. Runs once per frame while the screen
+    /// is open; the list follows the tail when auto-scroll is enabled.
+    fn sync_diagnostics(&mut self) {
+        let logs = self.runtime.logs();
+        self.monitor.refresh(logs);
+        // Connectivity is authoritative from the bridge, not inferred.
+        use crate::diagnostics::ComponentStatus;
+        let browser = self.runtime.browser_status();
+        self.monitor.set_status(
+            crate::diagnostics::Component::Extension,
+            if browser.is_connected() {
+                ComponentStatus::Active
+            } else {
+                ComponentStatus::Disconnected
+            },
+        );
+        let bridge_up = self
+            .runtime
+            .bridge_status()
+            .is_some_and(|status| status.listening);
+        self.monitor.set_status(
+            crate::diagnostics::Component::Bridge,
+            if bridge_up {
+                ComponentStatus::Active
+            } else {
+                ComponentStatus::Disconnected
+            },
+        );
+        let count = logs
+            .filtered(self.diagnostics.severity, self.diagnostics.component)
+            .len();
+        if count != self.diagnostics_items {
+            if count > self.diagnostics_items && self.diagnostics_items != usize::MAX {
+                self.diagnostics_list
+                    .splice(self.diagnostics_items..self.diagnostics_items, count - self.diagnostics_items);
+            } else {
+                self.diagnostics_list.reset(count);
+            }
+            self.diagnostics_items = count;
+        }
+        if self.diagnostics.auto_scroll && count > 0 {
+            self.diagnostics_list.scroll_to_end();
+        }
+        self.diagnostics_generation = logs.generation();
+    }
+
     pub fn overlay(&self) -> Overlay {
         self.overlay
     }
@@ -349,6 +412,11 @@ impl SetupWindow {
     /// True when something is changing in the background and the view should
     /// repaint soon: a running download, a pairing handshake, or live speech.
     fn needs_tick(&self) -> bool {
+        // The diagnostics console mirrors a live log stream: repaint while it
+        // is open so new entries appear without user input.
+        if self.overlay == Overlay::Diagnostics {
+            return true;
+        }
         let downloading = self.models.rows().iter().any(|row| {
             row.job
                 .as_ref()
@@ -1408,6 +1476,14 @@ impl SetupWindow {
                                 cx.notify();
                             },
                         )),
+                    )
+                    .child(
+                        footer_action("footer-logs", "Logs").on_click(cx.listener(
+                            |this, _, _window, cx| {
+                                this.overlay = Overlay::Diagnostics;
+                                cx.notify();
+                            },
+                        )),
                     ),
             )
             .child(
@@ -1417,6 +1493,321 @@ impl SetupWindow {
                         cx.notify();
                     },
                 )),
+            )
+    }
+
+    /// Live Diagnostics: pipeline status chips, console filters, and the
+    /// realtime log console. Every row comes from the runtime's log sink.
+    fn diagnostics_screen(&self, cx: &mut Context<Self>) -> Div {
+        use crate::diagnostics::{Component, ComponentStatus, SeverityFilter};
+
+        let logs = self.runtime.logs();
+        let severity = self.diagnostics.severity;
+        let component = self.diagnostics.component;
+        let entries = logs.filtered(severity, component);
+
+        let back = secondary_button("diagnostics-back", "Back").on_click(cx.listener(
+            |this, _, _, cx| {
+                this.overlay = Overlay::None;
+                cx.notify();
+            },
+        ));
+        let copy = footer_action("diagnostics-copy", "Copy Logs").on_click(cx.listener(
+            |this, _, _, cx| {
+                let entries = this
+                    .runtime
+                    .logs()
+                    .filtered(this.diagnostics.severity, this.diagnostics.component);
+                let text = entries
+                    .iter()
+                    .map(crate::diagnostics::LogEntry::line)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                this.diagnostics.flash("Copied!");
+                cx.notify();
+            },
+        ));
+        let export = footer_action("diagnostics-export", "Export").on_click(cx.listener(
+            |this, _, _, cx| {
+                let entries = this
+                    .runtime
+                    .logs()
+                    .filtered(this.diagnostics.severity, this.diagnostics.component);
+                let text = entries
+                    .iter()
+                    .map(crate::diagnostics::LogEntry::line)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let dir = this.history.dir().join("diagnostics");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join("mox-diagnostics.log");
+                let result = std::fs::write(&path, text);
+                this.diagnostics.flash(match result {
+                    Ok(()) => format!("Exported to {}", path.display()),
+                    Err(error) => format!("Export failed: {error}"),
+                });
+                cx.notify();
+            },
+        ));
+
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(back)
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(surface(tokens::TEXT_PRIMARY))
+                            .child("Live Diagnostics"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when_some(self.diagnostics.notice_text(), |row, notice| {
+                        row.child(mono(notice.to_owned(), tokens::ACTIVE_EMERALD))
+                    })
+                    .child(copy)
+                    .child(export),
+            );
+
+        // Pipeline status chips: log-derived, with connectivity overridden by
+        // the authoritative bridge/extension state.
+        let mut status = div().flex().flex_wrap().gap_2();
+        for health in self.monitor.health() {
+            let (tint, on_tint) = match health.status {
+                ComponentStatus::Active => (tokens::ACTIVE_EMERALD_TINT, tokens::ON_ACTIVE_EMERALD_TINT),
+                ComponentStatus::Waiting => (tokens::KBD_BG, tokens::ON_KBD_BG),
+                ComponentStatus::Error => (tokens::ERROR_RED_TINT, tokens::ON_ERROR_RED_TINT),
+                ComponentStatus::Disconnected => {
+                    (tokens::WARNING_AMBER_TINT, tokens::ON_WARNING_AMBER_TINT)
+                }
+            };
+            let activity = health
+                .last_activity
+                .map(|at| format!("{}s ago", at.elapsed().as_secs()))
+                .unwrap_or_else(|| "no activity".to_owned());
+            let mut chip = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w(px(96.0))
+                .p_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(surface(tokens::BORDER))
+                .bg(surface(tokens::BG))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(mono(
+                            health.component.short_label().to_owned(),
+                            tokens::TEXT_PRIMARY,
+                        ))
+                        .child(tag(health.status.label(), tint, on_tint)),
+                )
+                .child(mono(
+                    format!("{} events", health.events),
+                    tokens::TEXT_MUTED,
+                ))
+                .child(mono(activity, tokens::TEXT_MUTED));
+            if let Some(error) = &health.last_error {
+                chip = chip.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(surface(tokens::ERROR_RED))
+                        .child(error.clone()),
+                );
+            }
+            status = status.child(chip);
+        }
+
+        let severity_toggle = |value: SeverityFilter, cx: &mut Context<Self>| {
+            let selected = self.diagnostics.severity == value;
+            footer_action(format!("diagnostics-severity-{}", value.label()), value.label())
+                .when(selected, |button| {
+                    button
+                        .bg(surface(tokens::ACCENT_BLUE_TINT))
+                        .text_color(surface(tokens::ON_ACCENT_BLUE_TINT))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.diagnostics.severity = value;
+                    this.diagnostics_items = usize::MAX; // force list resync
+                    cx.notify();
+                }))
+        };
+        let mut filters = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(severity_toggle(SeverityFilter::All, cx))
+            .child(severity_toggle(SeverityFilter::Info, cx))
+            .child(severity_toggle(SeverityFilter::Warning, cx))
+            .child(severity_toggle(SeverityFilter::Error, cx));
+        for value in Component::ALL {
+            let selected = component == Some(value);
+            filters = filters.child(
+                footer_action(format!("diagnostics-component-{}", value.label()), value.label())
+                    .when(selected, |button| {
+                        button
+                            .bg(surface(tokens::ACCENT_BLUE_TINT))
+                            .text_color(surface(tokens::ON_ACCENT_BLUE_TINT))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // Clicking the active component clears the filter.
+                        this.diagnostics.component =
+                            (this.diagnostics.component != Some(value)).then_some(value);
+                        this.diagnostics_items = usize::MAX;
+                        cx.notify();
+                    })),
+            );
+        }
+        let auto_scroll = {
+            let on = self.diagnostics.auto_scroll;
+            footer_action(
+                "diagnostics-autoscroll",
+                if on { "Auto-scroll: On" } else { "Auto-scroll: Paused" },
+            )
+            .when(on, |button| {
+                button
+                    .bg(surface(tokens::ACTIVE_EMERALD_TINT))
+                    .text_color(surface(tokens::ON_ACTIVE_EMERALD_TINT))
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.diagnostics.auto_scroll = !this.diagnostics.auto_scroll;
+                cx.notify();
+            }))
+        };
+        let clear = footer_action("diagnostics-clear", "Clear").on_click(cx.listener(
+            |this, _, _, cx| {
+                this.runtime.logs().clear();
+                this.diagnostics_items = usize::MAX;
+                cx.notify();
+            },
+        ));
+
+        let console = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .rounded_sm()
+            .border_1()
+            .border_color(surface(tokens::BORDER))
+            .bg(surface(tokens::BG))
+            .child({
+                let list = self.diagnostics_list.clone();
+                gpui::list(list, move |index, _window, _cx| {
+                    let entry = entries.get(index).cloned();
+                    let (severity_color, row_bg) = match entry.as_ref().map(|e| e.severity) {
+                        Some(crate::diagnostics::Severity::Error) => {
+                            (tokens::ERROR_RED, Some(tokens::ERROR_RED_TINT))
+                        }
+                        Some(crate::diagnostics::Severity::Warning) => {
+                            (tokens::WARNING_AMBER, None)
+                        }
+                        _ => (tokens::TEXT_MUTED, None),
+                    };
+                    let mut row = div()
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(surface(tokens::BORDER))
+                        .font_family(tokens::FONT_MONO)
+                        .text_size(px(11.5));
+                    if let Some(bg) = row_bg {
+                        row = row.bg(surface(bg));
+                    }
+                    match entry {
+                        Some(entry) => {
+                            let time = entry.time_label();
+                            let severity = entry.severity.label();
+                            let component = entry.component.label();
+                            let segment = entry
+                                .segment_id
+                                .map(|id| format!(" #{id}"))
+                                .unwrap_or_default();
+                            row.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_color(surface(tokens::TEXT_MUTED))
+                                            .child(format!("{time} {severity:<5} {component:<9}{segment}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(surface(severity_color))
+                                            .child(entry.message),
+                                    ),
+                            )
+                        }
+                        None => row.child(div().child("")),
+                    }
+                    .into_any()
+                })
+            })
+            .into_any();
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(gpui::rgba(0x0F11_15E6))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .w_full()
+                    .max_w_128()
+                    .h_full()
+                    .max_h(px(640.0))
+                    .p_4()
+                    .rounded_md()
+                    .bg(surface(tokens::CARD))
+                    .border_1()
+                    .border_color(surface(tokens::BORDER))
+                    .overflow_hidden()
+                    .child(toolbar)
+                    .child(status)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(filters)
+                            .child(div().flex().items_center().gap_2().child(auto_scroll).child(clear)),
+                    )
+                    .child(divider())
+                    .child(console),
             )
     }
 
@@ -1600,6 +1991,7 @@ impl SetupWindow {
             }
             Overlay::History => Some(self.history_modal(cx)),
             Overlay::FirstRun => Some(self.first_run_modal(cx)),
+            Overlay::Diagnostics => Some(self.diagnostics_screen(cx)),
         }
     }
 
@@ -2088,6 +2480,9 @@ impl Render for SetupWindow {
             self.models.refresh();
         }
         self.sync_from_runtime();
+        if self.overlay == Overlay::Diagnostics {
+            self.sync_diagnostics();
+        }
         if self.needs_tick() {
             // A transient capture failure (e.g. SCK reporting no display right
             // after launch) is retried here instead of pausing forever.
