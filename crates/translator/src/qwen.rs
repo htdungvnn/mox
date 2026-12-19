@@ -27,7 +27,7 @@ use llama_cpp_2::{
     sampling::LlamaSampler,
 };
 use mox_core::{
-    language::Language,
+    language::{Language, TranslationLanguage},
     translation::{TranslationOutput, TranslationPurpose, TranslationRequest},
     TranslationError,
 };
@@ -275,9 +275,24 @@ impl QwenEngine {
         let vocab = model.vocab();
         let budget = self.params.token_budget();
 
+        // Same-language requests are cleanups, not translations: when the
+        // transcript already is in the target language, keep it verbatim
+        // rather than asking the model to "translate" a language to itself.
+        let same_language = request.is_same_language();
+        if same_language {
+            return Ok(TimedTranslation {
+                output: TranslationOutput {
+                    segment_id: request.segment_id,
+                    stage: request.purpose.stage(),
+                    vietnamese: source.to_owned(),
+                },
+                timing: TranslationTiming::default(),
+            });
+        }
+        let target = request.target_language;
         let mut first_token = None::<Duration>;
         let mut attempt = 0u32;
-        let (vietnamese, prompt_tokens, generated) = loop {
+        let (translated, prompt_tokens, generated) = loop {
             let prompt = render_prompt(model, request, attempt > 0);
             // `add_special` lets the GGUF's own BOS/EOS policy apply.
             let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
@@ -350,15 +365,16 @@ impl QwenEngine {
                 }
                 Err(error) => return Err(error),
             };
-            if looks_vietnamese(&candidate) && !has_cjk(&candidate) {
+            if matches_target_language(&candidate, target) {
                 break (candidate, tokens.len(), generated);
             }
             if attempt > 0 {
-                // Two attempts produced no Vietnamese: report it instead of
-                // publishing the wrong language as a translation.
-                return Err(TranslationError::Inference(
-                    "the model did not produce Vietnamese text".to_owned(),
-                ));
+                // Two attempts produced the wrong language: report it instead
+                // of publishing it as a translation.
+                return Err(TranslationError::Inference(format!(
+                    "the model did not produce {} text",
+                    target.label()
+                )));
             }
             // The reply drifted into another language (e.g. Chinese for a
             // Japanese input). Retry once with a corrective instruction
@@ -371,7 +387,7 @@ impl QwenEngine {
             output: TranslationOutput {
                 segment_id: request.segment_id,
                 stage: request.purpose.stage(),
-                vietnamese,
+                vietnamese: translated,
             },
             timing: TranslationTiming {
                 first_token: first_token.unwrap_or(total),
@@ -402,30 +418,41 @@ fn sampler_for(params: &QwenParams) -> LlamaSampler {
 /// falling back to the plain prompt from SPEC §8.3.
 ///
 /// With `retry` the prompt adds a corrective instruction: the previous reply
-/// was not Vietnamese.
+/// was not in the target language.
 fn render_prompt(model: &LlamaModel, request: &TranslationRequest, retry: bool) -> String {
+    let target = request.target_language;
+    let label = crate::target_label(target);
+    let correction = format!(
+        "\nYour previous reply was not {label}. Reply with the {label} translation only."
+    );
     let mut fallback = build_prompt(request);
     if retry {
-        fallback.push_str(
-            "\nYour previous reply was not Vietnamese. Reply with the Vietnamese translation only.",
-        );
+        fallback.push_str(&correction);
     }
     let Some(language) = language_hint(request) else {
         return fallback;
     };
     let system = format!(
-        "{}\nThe transcript is in {language}.\nAlways answer in Vietnamese, never in Chinese or Japanese.",
-        crate::TRANSLATION_INSTRUCTION
+        "{}\nThe transcript is in {language}.\nAlways answer in {label}, never in another language.",
+        crate::translation_instruction(target)
     );
     let mut user = user_message(request);
     if retry {
-        user.push_str(
-            "\nYour previous reply was not Vietnamese. Reply with the Vietnamese translation only.",
-        );
+        user.push_str(&correction);
     }
     match chat_prompt(model, &system, &user) {
         Some(prompt) => prompt,
         None => fallback,
+    }
+}
+
+/// One worked example per target language, anchoring the output script.
+fn example_for(target: TranslationLanguage) -> Option<&'static str> {
+    match target {
+        TranslationLanguage::Vietnamese => Some("Đây là một cây bút."),
+        TranslationLanguage::English => Some("This is a pen."),
+        TranslationLanguage::Japanese => Some("これはペンです。"),
+        TranslationLanguage::Chinese => Some("这是一支笔。"),
     }
 }
 
@@ -439,18 +466,26 @@ fn language_hint(request: &TranslationRequest) -> Option<&'static str> {
 }
 
 fn user_message(request: &TranslationRequest) -> String {
+    let label = crate::target_label(request.target_language);
     let mut message = String::with_capacity(128);
     // One worked example anchors the target language, which small models
     // otherwise confuse with the source script (especially for CJK input).
-    message.push_str("Example:\nOriginal: これはペンです\nVietnamese: Đây là một cây bút.\n\n");
+    if let Some(example) = example_for(request.target_language) {
+        message.push_str("Example:\nOriginal: これはペンです\n");
+        message.push_str(label);
+        message.push_str(": ");
+        message.push_str(example);
+        message.push_str("\n\n");
+    }
     if !request.context.is_empty() {
         message.push_str("Previous context:\n");
-        for (original, vietnamese) in &request.context {
+        for (original, translated) in &request.context {
             message.push_str("Original: ");
             message.push_str(original);
             message.push('\n');
-            message.push_str("Vietnamese: ");
-            message.push_str(vietnamese);
+            message.push_str(label);
+            message.push_str(": ");
+            message.push_str(translated);
             message.push('\n');
         }
         message.push('\n');
@@ -459,12 +494,14 @@ fn user_message(request: &TranslationRequest) -> String {
     message.push_str(&request.text);
     message.push('\n');
     message.push_str(match request.purpose {
-        TranslationPurpose::Instant => "Produce a concise provisional Vietnamese subtitle.",
-        TranslationPurpose::Final => "Produce the final natural Vietnamese subtitle.",
+        TranslationPurpose::Instant => "Produce a concise provisional subtitle.",
+        TranslationPurpose::Final => "Produce the final natural subtitle.",
     });
     // A completion-style cue is far more reliable than instructions alone for
     // small models, which otherwise tend to echo the source.
-    message.push_str("\nVietnamese: ");
+    message.push('\n');
+    message.push_str(label);
+    message.push_str(": ");
     message
 }
 
@@ -482,34 +519,72 @@ fn chat_prompt(model: &LlamaModel, system: &str, user: &str) -> Option<String> {
 /// Vietnamese uses Latin script with distinctive diacritics; a reply made
 /// only of CJK characters is a language failure, not a translation.
 pub fn looks_vietnamese(text: &str) -> bool {
-    let (latin, cjk) = script_counts(text);
-    if latin == 0 {
+    let scripts = script_counts(text);
+    if scripts.latin == 0 {
         return false;
     }
-    cjk <= latin
+    scripts.cjk <= scripts.latin
 }
 
 /// Whether `text` still contains Han or Kana characters. A Vietnamese
 /// translation may keep a proper name, but a CJK-heavy reply is the source
 /// leaking through.
 pub fn has_cjk(text: &str) -> bool {
-    script_counts(text).1 > 0
+    script_counts(text).cjk > 0
 }
 
-fn script_counts(text: &str) -> (usize, usize) {
-    let mut latin = 0usize;
-    let mut cjk = 0usize;
+/// Whether a generated reply plausibly is in the target language.
+///
+/// This is a script-shape check per language, not language identification:
+///
+/// - Vietnamese / English: Latin text, not dominated by CJK.
+/// - Japanese: contains Kana (Hiragana/Katakana) or Han characters.
+/// - Chinese: contains Han characters (Kana is allowed, since Japanese
+///   names can appear).
+///
+/// A reply that fails it is retried once, then reported as an error.
+pub fn matches_target_language(text: &str, target: TranslationLanguage) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let scripts = script_counts(text);
+    match target {
+        TranslationLanguage::Vietnamese => scripts.latin > 0 && scripts.cjk <= scripts.latin,
+        TranslationLanguage::English => scripts.latin > 0 && scripts.cjk <= scripts.latin,
+        TranslationLanguage::Japanese => scripts.kana > 0 || scripts.han > 0,
+        TranslationLanguage::Chinese => scripts.han > 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ScriptCounts {
+    latin: usize,
+    cjk: usize,
+    /// Han characters (shared by Chinese and Japanese).
+    han: usize,
+    /// Hiragana or Katakana.
+    kana: usize,
+}
+
+fn script_counts(text: &str) -> ScriptCounts {
+    let mut counts = ScriptCounts::default();
     for ch in text.chars() {
-        if ch.is_ascii_alphabetic() || matches!(ch as u32, 0x00C0..=0x024F | 0x1E00..=0x1EFF) {
-            latin += 1;
+        let code = ch as u32;
+        if ch.is_ascii_alphabetic() || matches!(code, 0x00C0..=0x024F | 0x1E00..=0x1EFF) {
+            counts.latin += 1;
         } else if matches!(
-            ch as u32,
+            code,
             0x4E00..=0x9FFF | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0xAC00..=0xD7AF
         ) {
-            cjk += 1;
+            counts.cjk += 1;
+            if matches!(code, 0x4E00..=0x9FFF | 0x3400..=0x4DBF) {
+                counts.han += 1;
+            } else if matches!(code, 0x3040..=0x30FF) {
+                counts.kana += 1;
+            }
         }
     }
-    (latin, cjk)
+    counts
 }
 
 /// Validate the raw generation and strip template/formatting leftovers.

@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    audio::AudioSource, ids::ModelId, language::RecognitionLanguage,
+    audio::AudioSource,
+    ids::ModelId,
+    language::{RecognitionLanguage, TranslationLanguage},
     session::BrowserConnectionStatus,
 };
 
@@ -37,6 +39,8 @@ impl Default for AudioConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TranslationConfig {
+    /// Language the translated subtitles are written in (default: Vietnamese).
+    pub output_language: TranslationLanguage,
     pub instant_enabled: bool,
     pub final_enabled: bool,
     /// Previous finalized segments included as Final context.
@@ -50,6 +54,7 @@ pub struct TranslationConfig {
 impl Default for TranslationConfig {
     fn default() -> Self {
         Self {
+            output_language: TranslationLanguage::Vietnamese,
             instant_enabled: true,
             final_enabled: true,
             context_segments: 2,
@@ -123,6 +128,10 @@ mod tests {
         let config = AppConfig::default();
         assert_eq!(config.audio.source, AudioSource::SystemAudio);
         assert_eq!(config.audio.recognition_language, RecognitionLanguage::Auto);
+        assert_eq!(
+            config.translation.output_language,
+            TranslationLanguage::Vietnamese
+        );
         assert!(config.translation.instant_enabled);
         assert!(config.translation.final_enabled);
         assert_eq!(config.translation.context_segments, 2);

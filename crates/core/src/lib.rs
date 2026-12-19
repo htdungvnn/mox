@@ -37,7 +37,7 @@ pub use error::{AudioCaptureError, ModelError, SttError, SubtitleDeliveryError, 
 pub use history::{FinalTranscriptEntry, TranscriptHistory};
 pub use history_store::{HistoryError, HistoryStore, Retention, SessionRecord, HISTORY_EXTENSION};
 pub use ids::{ModelId, Revision, SegmentId, SessionId};
-pub use language::{Language, RecognitionLanguage};
+pub use language::{Language, RecognitionLanguage, TranslationLanguage};
 pub use metrics::{LatencySummary, LatencyTracker, PipelineLatency};
 pub use models::{format_size, ModelDescriptor, ModelFormat, ModelRole};
 pub use paths::{default_data_dir, default_history_dir, default_model_dir};

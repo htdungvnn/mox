@@ -2,7 +2,11 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-use crate::{ids::SegmentId, language::Language, subtitle::SubtitleStage};
+use crate::{
+    ids::SegmentId,
+    language::{Language, TranslationLanguage},
+    subtitle::SubtitleStage,
+};
 
 /// Why a translation is requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -28,10 +32,12 @@ pub struct TranslationRequest {
     pub segment_id: SegmentId,
     pub purpose: TranslationPurpose,
     pub source_language: Option<Language>,
+    /// Language the translation must be written in.
+    pub target_language: TranslationLanguage,
     pub text: String,
     pub start: Duration,
     pub end: Duration,
-    /// Previously finalized (original, vietnamese) pairs, oldest first.
+    /// Previously finalized (original, translation) pairs, oldest first.
     pub context: Vec<(String, String)>,
 }
 
@@ -41,6 +47,7 @@ impl TranslationRequest {
             segment_id,
             purpose: TranslationPurpose::Instant,
             source_language: None,
+            target_language: TranslationLanguage::default(),
             text: text.into(),
             start: Duration::ZERO,
             end: Duration::ZERO,
@@ -70,6 +77,17 @@ impl TranslationRequest {
         self.source_language = language;
         self
     }
+
+    pub fn with_target(mut self, target: TranslationLanguage) -> Self {
+        self.target_language = target;
+        self
+    }
+
+    /// True when the requested output language equals the spoken source
+    /// language, so the "translation" is really a transcription cleanup.
+    pub fn is_same_language(&self) -> bool {
+        self.source_language.as_ref() == Some(&self.target_language.language())
+    }
 }
 
 /// Successful translation output.
@@ -77,6 +95,8 @@ impl TranslationRequest {
 pub struct TranslationOutput {
     pub segment_id: SegmentId,
     pub stage: SubtitleStage,
+    /// Translated text in the request's target language. The field name is
+    /// kept for wire compatibility with the extension (`vietnamese`).
     pub vietnamese: String,
 }
 
@@ -173,5 +193,29 @@ mod tests {
             .with_context(vec![("x".into(), "y".into())]);
         assert_eq!(request.purpose, TranslationPurpose::Final);
         assert_eq!(request.context.len(), 1);
+    }
+
+    #[test]
+    fn target_language_defaults_to_vietnamese_and_is_settable() {
+        let request = TranslationRequest::instant(SegmentId::FIRST, "hi");
+        assert_eq!(
+            request.target_language,
+            TranslationLanguage::Vietnamese
+        );
+        let request = request.with_target(TranslationLanguage::Japanese);
+        assert_eq!(request.target_language, TranslationLanguage::Japanese);
+    }
+
+    #[test]
+    fn same_language_is_detected_from_the_source_hint() {
+        let request = TranslationRequest::instant(SegmentId::FIRST, "hi")
+            .with_language(Some(Language::Japanese))
+            .with_target(TranslationLanguage::Japanese);
+        assert!(request.is_same_language());
+        let request = request.with_target(TranslationLanguage::Vietnamese);
+        assert!(!request.is_same_language());
+        // Without a source hint nothing can be claimed to be the same.
+        let request = TranslationRequest::instant(SegmentId::FIRST, "hi");
+        assert!(!request.is_same_language());
     }
 }

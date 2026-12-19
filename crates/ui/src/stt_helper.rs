@@ -177,7 +177,15 @@ impl Default for HelperPaths {
 
 impl SttHelperProcess {
     /// Spawn the helper, handshake, and load `model_path`.
-    pub fn start(paths: &HelperPaths, model_path: &Path) -> Result<Self, HelperError> {
+    ///
+    /// `language` is the recognition hint: `None` lets whisper detect the
+    /// language, `Some` pins it. It is sent in the handshake, so the helper
+    /// never has to guess from the environment.
+    pub fn start(
+        paths: &HelperPaths,
+        model_path: &Path,
+        language: Option<Language>,
+    ) -> Result<Self, HelperError> {
         if !model_path.is_file() {
             return Err(HelperError::NoModel);
         }
@@ -263,7 +271,7 @@ impl SttHelperProcess {
                 &Envelope::client(ClientMessage::Hello(Hello {
                     protocol_version: PROTOCOL_VERSION,
                     auth_token: token,
-                    language: None,
+                    language: recognition_language(language.clone()),
                     heartbeat_ms: DEFAULT_HEARTBEAT.as_millis() as u64,
                 })),
             )
@@ -579,6 +587,9 @@ fn heartbeat_loop(mut stream: Connection, closed: Arc<AtomicBool>) {
 pub const HELPER_BACKEND_NAME: &str = "whisper.cpp (STT helper process)";
 
 /// Language hint for the helper handshake (auto-detect when `None`).
+///
+/// Only languages whisper.cpp recognizes explicitly are forwarded; anything
+/// else becomes `None` (= detect) instead of being silently ignored later.
 pub fn recognition_language(language: Option<Language>) -> Option<Language> {
-    language
+    language.filter(mox_core::Language::is_recognizable)
 }

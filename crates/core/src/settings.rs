@@ -103,7 +103,10 @@ impl SettingsStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{audio::AudioSource, language::RecognitionLanguage};
+    use crate::{
+        audio::AudioSource,
+        language::{RecognitionLanguage, TranslationLanguage},
+    };
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mox-settings-{name}-{}", std::process::id()));
@@ -128,6 +131,7 @@ mod tests {
         let mut config = AppConfig::default();
         config.audio.source = AudioSource::Microphone;
         config.audio.recognition_language = RecognitionLanguage::Japanese;
+        config.translation.output_language = TranslationLanguage::English;
         config.translation.instant_enabled = false;
         config.subtitles.font_scale = 1.4;
         store.save(&config).expect("save");

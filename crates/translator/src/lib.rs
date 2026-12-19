@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 
 use mox_core::{
     ids::{Revision, SegmentId},
+    language::TranslationLanguage,
     subtitle::SubtitleStage,
     TranslationRequest,
 };
@@ -26,33 +27,58 @@ pub use qwen::{
 pub use service::{percentile_ms, ServiceConfig, ServiceStats, SubtitleService};
 
 /// Instruction prefix shared by Instant and Final requests.
-pub const TRANSLATION_INSTRUCTION: &str = "Translate the supplied speech transcript into natural \
-conversational Vietnamese.\n\
+///
+/// The target language is appended by [`translation_instruction`]; this
+/// constant keeps the language-independent part of the contract.
+pub const TRANSLATION_INSTRUCTION: &str = "Translate the supplied speech transcript into \
+natural conversational {language}.\n\
 Preserve meaning, tone, slang, profanity, terminology, and relevant context.\n\
 Do not intentionally censor, omit, judge, or invent information.\n\
-Return only the Vietnamese subtitle text.";
+Return only the {language} subtitle text.";
+
+/// The instruction for one target language, with `{language}` filled in.
+pub fn translation_instruction(target: TranslationLanguage) -> String {
+    TRANSLATION_INSTRUCTION.replace("{language}", target.label())
+}
+
+/// Label used for the target language in prompt scaffolding.
+pub fn target_label(target: TranslationLanguage) -> &'static str {
+    target.label()
+}
 
 /// Build the full prompt for a request.
 ///
 /// Context pairs are rendered oldest-first as previous turns so the model can
 /// follow the conversation without seeing the whole transcript.
 pub fn build_prompt(request: &TranslationRequest) -> String {
+    let target = request.target_language;
+    let label = target_label(target);
     let mut prompt = String::with_capacity(256);
-    prompt.push_str(TRANSLATION_INSTRUCTION);
+    prompt.push_str(&translation_instruction(target));
     prompt.push_str("\n\n");
     if let Some(language) = request.source_language.as_ref().and_then(spoken_name) {
         prompt.push_str("The transcript is in ");
         prompt.push_str(language);
         prompt.push_str(".\n\n");
+        if request.is_same_language() {
+            // The transcript already is in the target language: say so once,
+            // explicitly, so the model cleans up rather than translating
+            // between two names for the same language.
+            prompt.push_str(
+                "The transcript is already in the target language. \
+                 Return it lightly cleaned (punctuation, casing, filler words) without translating it.\n\n",
+            );
+        }
     }
     if !request.context.is_empty() {
         prompt.push_str("Previous context:\n");
-        for (original, vietnamese) in &request.context {
+        for (original, translated) in &request.context {
             prompt.push_str("Original: ");
             prompt.push_str(original);
             prompt.push('\n');
-            prompt.push_str("Vietnamese: ");
-            prompt.push_str(vietnamese);
+            prompt.push_str(label);
+            prompt.push_str(": ");
+            prompt.push_str(translated);
             prompt.push('\n');
         }
         prompt.push('\n');
@@ -62,10 +88,10 @@ pub fn build_prompt(request: &TranslationRequest) -> String {
     prompt.push('\n');
     prompt.push_str(match request.purpose {
         mox_core::translation::TranslationPurpose::Instant => {
-            "Produce a concise provisional Vietnamese subtitle."
+            "Produce a concise provisional subtitle."
         }
         mox_core::translation::TranslationPurpose::Final => {
-            "Produce the final natural Vietnamese subtitle."
+            "Produce the final natural subtitle."
         }
     });
     prompt

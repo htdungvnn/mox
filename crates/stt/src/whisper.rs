@@ -25,14 +25,23 @@ pub const SUPPORTED_LANGUAGES: [Language; 3] =
 
 /// whisper.cpp language code for a [`Language`], or `None` for automatic
 /// detection.
+///
+/// Only languages whisper.cpp is actually used for here map to a code:
+/// English, Japanese, and Chinese. Vietnamese is an output language, and an
+/// unknown `Other` tag is never forwarded as a hint (whisper would silently
+/// fall back to English), so both select automatic detection instead.
 pub fn language_code(language: Option<Language>) -> Option<&'static str> {
     match language? {
         Language::English => Some("en"),
         Language::Japanese => Some("ja"),
         Language::Chinese => Some("zh"),
-        // Vietnamese is a translation target, never a recognition input.
-        _ => None,
+        Language::Vietnamese | Language::Other(_) => None,
     }
+}
+
+/// True when whisper.cpp can be asked to recognize `language` explicitly.
+pub fn is_recognizable(language: &Language) -> bool {
+    language.is_recognizable()
 }
 
 /// Map whisper.cpp's detected language id back to a domain language.
@@ -198,6 +207,9 @@ impl WhisperEngine {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         let language = language.or_else(|| self.params.language.clone());
         params.set_language(language_code(language.clone()));
+        // An explicit hint switches detection off in whisper.cpp; keeping the
+        // two in sync is what makes Auto Detect actually detect.
+        params.set_detect_language(language_code(language.clone()).is_none());
         params.set_translate(self.params.translate);
         params.set_n_threads(self.params.thread_count());
         let state = self.state()?;
@@ -332,6 +344,15 @@ mod tests {
         assert_eq!(language_code(None), None);
         // Vietnamese is never a recognition input.
         assert_eq!(language_code(Some(Language::Vietnamese)), None);
+    }
+
+    #[test]
+    fn recognizable_languages_match_the_initial_product_set() {
+        assert!(is_recognizable(&Language::English));
+        assert!(is_recognizable(&Language::Japanese));
+        assert!(is_recognizable(&Language::Chinese));
+        assert!(!is_recognizable(&Language::Vietnamese));
+        assert!(!is_recognizable(&Language::Other("ko".to_owned())));
     }
 
     #[test]

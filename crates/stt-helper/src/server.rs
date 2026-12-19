@@ -67,6 +67,13 @@ pub fn run(args: HelperArgs) -> Result<(), ServerError> {
     transport::set_read_timeout(&stream, Some(args.heartbeat_timeout))?;
 
     let language = handshake(&mut stream, &args)?;
+    eprintln!(
+        "mox-stt-helper: recognition language {}",
+        match &language {
+            Some(language) => format!("{language} (hint)"),
+            None => "auto-detect".to_owned(),
+        }
+    );
     let mut session = Session::new(language);
     let result = serve(&mut stream, &mut session, &parent_gone);
     // Flush whatever speech was open so a crash of the client still yields
@@ -168,6 +175,7 @@ struct Session {
     vad: Option<SileroVad>,
     whisper: WhisperEngine,
     stream: SpeechStream,
+    /// Recognition hint from the handshake: `None` = whisper detects it.
     language: Option<Language>,
     paused: bool,
     /// Last revision emitted per segment (monotonic revisions).
@@ -180,6 +188,7 @@ struct Session {
 
 impl Session {
     fn new(language: Option<Language>) -> Self {
+        let language = language.filter(Language::is_recognizable);
         Self {
             vad: None,
             whisper: WhisperEngine::new(),
@@ -320,11 +329,19 @@ impl Session {
             let rtf = infer.as_secs_f64() / audio_secs.max(0.001);
             if update.kind == SpeechSegmentKind::Final {
                 eprintln!(
-                    "mox-stt-helper: final seg={} audio={:.2}s infer={:.0}ms rtf={rtf:.2} reason={}",
+                    "mox-stt-helper: final seg={} audio={:.2}s infer={:.0}ms rtf={rtf:.2} reason={} lang={}",
                     update.segment_id,
                     audio_secs,
                     infer.as_secs_f64() * 1000.0,
                     update.reason.label(),
+                    match (&self.language, &result) {
+                        (Some(hint), _) => format!("{hint} (hint)"),
+                        (None, Ok(segment)) => segment
+                            .language
+                            .as_ref()
+                            .map_or_else(|| "detect: unknown".to_owned(), |l| format!("{l} (detected)")),
+                        (None, Err(_)) => "detect: failed".to_owned(),
+                    },
                 );
             }
             let segment = match result {
