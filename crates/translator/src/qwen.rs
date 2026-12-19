@@ -266,20 +266,11 @@ impl QwenEngine {
                 "the transcript is empty".to_owned(),
             ));
         }
-        let model = self.model.as_ref().ok_or(TranslationError::NoModelLoaded)?;
-        let backend = backend()?;
-        if cancel.is_cancelled() {
-            return Err(TranslationError::Cancelled);
-        }
-        let started = Instant::now();
-        let vocab = model.vocab();
-        let budget = self.params.token_budget();
-
         // Same-language requests are cleanups, not translations: when the
         // transcript already is in the target language, keep it verbatim
         // rather than asking the model to "translate" a language to itself.
-        let same_language = request.is_same_language();
-        if same_language {
+        // This needs no model, so it is decided before the model check.
+        if request.is_same_language() {
             return Ok(TimedTranslation {
                 output: TranslationOutput {
                     segment_id: request.segment_id,
@@ -289,6 +280,14 @@ impl QwenEngine {
                 timing: TranslationTiming::default(),
             });
         }
+        let model = self.model.as_ref().ok_or(TranslationError::NoModelLoaded)?;
+        let backend = backend()?;
+        if cancel.is_cancelled() {
+            return Err(TranslationError::Cancelled);
+        }
+        let started = Instant::now();
+        let vocab = model.vocab();
+        let budget = self.params.token_budget();
         let target = request.target_language;
         let mut first_token = None::<Duration>;
         let mut attempt = 0u32;
@@ -710,6 +709,54 @@ mod tests {
         assert!(!looks_vietnamese(""));
         assert!(has_cjk("你好，你 okay ？"));
         assert!(!has_cjk("Xin chào, bạn khỏe không?"));
+    }
+
+    #[test]
+    fn target_language_check_accepts_each_script_and_rejects_others() {
+        assert!(matches_target_language(
+            "Xin chào, bạn khỏe không?",
+            TranslationLanguage::Vietnamese
+        ));
+        assert!(matches_target_language(
+            "Hello, how are you?",
+            TranslationLanguage::English
+        ));
+        assert!(matches_target_language(
+            "こんにちは、元気ですか？",
+            TranslationLanguage::Japanese
+        ));
+        assert!(matches_target_language(
+            "你好，你过得还好吗？",
+            TranslationLanguage::Chinese
+        ));
+
+        // A CJK-only reply is never a valid Vietnamese/English translation.
+        assert!(!matches_target_language(
+            "你好，你过得还好吗？",
+            TranslationLanguage::Vietnamese
+        ));
+        assert!(!matches_target_language(
+            "こんにちは",
+            TranslationLanguage::English
+        ));
+        // Chinese output needs Han characters, not just Latin or Kana.
+        assert!(!matches_target_language(
+            "Xin chào",
+            TranslationLanguage::Chinese
+        ));
+        assert!(!matches_target_language("", TranslationLanguage::Japanese));
+    }
+
+    #[test]
+    fn same_language_request_returns_the_transcript_unchanged() {
+        // No model is loaded: a same-language request is a pass-through, not
+        // an inference, so it must still succeed.
+        let mut engine = QwenEngine::new();
+        let request = TranslationRequest::instant(mox_core::ids::SegmentId::FIRST, "こんにちは")
+            .with_language(Some(Language::Japanese))
+            .with_target(TranslationLanguage::Japanese);
+        let output = engine.translate(&request).expect("pass-through");
+        assert_eq!(output.vietnamese, "こんにちは");
     }
 
     #[test]

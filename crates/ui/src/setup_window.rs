@@ -7,7 +7,7 @@ use gpui::{
 use mox_core::{
     models::ModelRole,
     session::{BrowserConnectionStatus, EngineStatus},
-    AudioSource, HistoryStore, RecognitionLanguage,
+    AudioSource, HistoryStore, RecognitionLanguage, TranslationLanguage,
 };
 
 use crate::{
@@ -45,6 +45,7 @@ pub struct SetupWindowModel {
     /// Label of the configured input device (disconnected ones are marked).
     pub input_device: Option<String>,
     pub recognition_language: RecognitionLanguage,
+    pub output_language: TranslationLanguage,
     pub stt_model: Option<String>,
     pub translation_model: Option<String>,
     pub instant_enabled: bool,
@@ -83,6 +84,7 @@ impl Default for SetupWindowModel {
             audio_source: AudioSource::SystemAudio,
             input_device: None,
             recognition_language: RecognitionLanguage::Auto,
+            output_language: TranslationLanguage::Vietnamese,
             stt_model: None,
             translation_model: None,
             instant_enabled: true,
@@ -258,6 +260,10 @@ impl SetupWindow {
         }
         self.model.stt = snapshot.stt;
         self.model.vad_active = snapshot.vad_active;
+        // Languages live in the runtime's config: mirror them so the
+        // selectors always show what the next session will actually use.
+        self.model.recognition_language = self.runtime.recognition_language();
+        self.model.output_language = self.runtime.output_language();
         self.model.stt_model = snapshot.stt_model;
         self.model.stt_model_loaded = snapshot.stt_model_loaded;
         self.model.translation_model = snapshot.translation_model;
@@ -380,44 +386,35 @@ impl SetupWindow {
         .detach();
     }
 
+    /// One coherent session state for the header, the action area, and tests.
+    ///
+    /// Priority: a failure is never hidden behind "active"; a missing speech
+    /// worker is never reported as translation; pause/processing/idle/listening
+    /// are mutually exclusive.
+    fn session_state(&self) -> SessionState {
+        match self.model.engine {
+            EngineStatus::Failed => return SessionState::Error,
+            EngineStatus::Stopping => return SessionState::Stopping,
+            EngineStatus::Starting => return SessionState::Starting,
+            _ => {}
+        }
+        let stt_dead = matches!(self.model.stt, SttState::Failed | SttState::Idle);
+        match self.model.engine {
+            EngineStatus::Running if stt_dead => SessionState::SttUnavailable,
+            EngineStatus::Paused => SessionState::Paused,
+            EngineStatus::Running => match self.model.stt {
+                SttState::Transcribing => SessionState::Processing,
+                SttState::Translating => SessionState::Translating,
+                _ => SessionState::Listening,
+            },
+            _ => SessionState::Idle,
+        }
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> Div {
-        let backend_ready = !matches!(
-            self.model.engine,
-            EngineStatus::Failed | EngineStatus::Stopping
-        );
-        // The engine can still be Running while the speech worker is gone
-        // (helper crashed): never claim translation is active without STT.
-        let stt_unavailable =
-            self.model.stt == SttState::Failed && self.model.engine == EngineStatus::Running;
-        let (dot, tint, on_tint, border, label) = if stt_unavailable {
-            (
-                tokens::WARNING_AMBER,
-                tokens::WARNING_AMBER_TINT,
-                tokens::ON_WARNING_AMBER_TINT,
-                tokens::WARNING_AMBER,
-                "STT Unavailable",
-            )
-        } else if backend_ready {
-            (
-                tokens::ACTIVE_EMERALD,
-                tokens::ACTIVE_EMERALD_TINT,
-                tokens::ON_ACTIVE_EMERALD_TINT,
-                tokens::ACTIVE_EMERALD,
-                match self.model.engine {
-                    EngineStatus::Running => "Translation Active",
-                    EngineStatus::Paused => "Translation Paused",
-                    _ => "Backend Ready",
-                },
-            )
-        } else {
-            (
-                tokens::WARNING_AMBER,
-                tokens::WARNING_AMBER_TINT,
-                tokens::ON_WARNING_AMBER_TINT,
-                tokens::WARNING_AMBER,
-                "Backend Unavailable",
-            )
-        };
+        let state = self.session_state();
+        let (dot, tint, on_tint, border) = state.palette();
+        let label = state.label();
 
         let extension_connected = self.model.browser.is_connected();
         let (ext_dot, ext_tint, ext_on, ext_border, ext_label) = if extension_connected {
@@ -907,13 +904,52 @@ impl SetupWindow {
     }
 
     fn translation_card(&self, cx: &mut Context<Self>) -> Div {
+        // One pill per option; the selected one is highlighted. Controls are
+        // disabled (and say why) while a session owns the configuration.
+        let locked = self.is_active();
+        let input_selector = {
+            let mut row = div().flex().flex_wrap().items_center().gap_1();
+            for option in RecognitionLanguage::ALL {
+                row = row.child(self.language_option(
+                    format!("mox-input-language-{}", option.short_label()),
+                    option.label(),
+                    option == self.model.recognition_language,
+                    locked,
+                    cx,
+                    LanguageChoice::Input(option),
+                ));
+            }
+            row
+        };
+        let output_selector = {
+            let mut row = div().flex().flex_wrap().items_center().gap_1();
+            for option in TranslationLanguage::ALL {
+                row = row.child(self.language_option(
+                    format!("mox-output-language-{}", option.label()),
+                    option.label(),
+                    option == self.model.output_language,
+                    locked,
+                    cx,
+                    LanguageChoice::Output(option),
+                ));
+            }
+            row
+        };
+        // An unsupported model/language combination is reported, not hidden.
+        let compatibility = (!self.model.stt_model_loaded
+            && self.model.recognition_language != RecognitionLanguage::Auto)
+            .then(|| {
+                mono(
+                    "Install a speech model to use an explicit input language",
+                    tokens::ON_WARNING_AMBER_TINT,
+                )
+            });
         card()
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
+                    .flex_col()
+                    .gap_2()
                     .border_b_1()
                     .border_color(surface(tokens::BORDER))
                     .pb_2()
@@ -921,30 +957,37 @@ impl SetupWindow {
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_2()
-                            .child(section_label("Source Language"))
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(surface(tokens::BG))
-                                    .border_1()
-                                    .border_color(surface(tokens::BORDER))
-                                    .child(mono(
-                                        self.model.recognition_language.label(),
-                                        tokens::TEXT_PRIMARY,
-                                    )),
-                            ),
+                            .child(section_label("Input Language"))
+                            .child(tag(
+                                self.model.recognition_language.short_label(),
+                                tokens::BG,
+                                tokens::TEXT_PRIMARY,
+                            )),
                     )
+                    .child(input_selector)
+                    .when_some(compatibility, |card, warning| card.child(warning))
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_2()
-                            .child(section_label("Translation Language"))
-                            .child(tag("Vietnamese", tokens::BG, tokens::TEXT_PRIMARY)),
-                    ),
+                            .child(section_label("Output Language"))
+                            .child(tag(
+                                self.model.output_language.label(),
+                                tokens::BG,
+                                tokens::TEXT_PRIMARY,
+                            )),
+                    )
+                    .child(output_selector)
+                    .when(locked, |card| {
+                        card.child(mono(
+                            "Languages are locked while a session is active · Stop to change them",
+                            tokens::ON_WARNING_AMBER_TINT,
+                        ))
+                    }),
             )
             .child(
                 div()
@@ -966,6 +1009,69 @@ impl SetupWindow {
                         InstantOrFinal::Final,
                     ))),
             )
+    }
+
+    /// One selectable language pill.
+    fn language_option(
+        &self,
+        id: String,
+        label: &'static str,
+        selected: bool,
+        locked: bool,
+        cx: &mut Context<Self>,
+        choice: LanguageChoice,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .bg(surface(if selected {
+                tokens::CARD_HOVER
+            } else {
+                tokens::BG
+            }))
+            .border_1()
+            .border_color(surface(if selected {
+                tokens::ACCENT_BLUE
+            } else {
+                tokens::BORDER
+            }))
+            .text_size(px(12.0))
+            .text_color(surface(if locked {
+                tokens::TEXT_MUTED
+            } else if selected {
+                tokens::TEXT_PRIMARY
+            } else {
+                tokens::TEXT_MUTED
+            }))
+            .cursor_pointer()
+            .when(!locked, |pill| {
+                pill.hover(|style| style.bg(surface(tokens::CARD_HOVER)))
+            })
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                // The runtime enforces the active-session lock; its error is
+                // surfaced verbatim instead of being swallowed.
+                let result = match choice {
+                    LanguageChoice::Input(language) => {
+                        this.runtime.set_recognition_language(language)
+                    }
+                    LanguageChoice::Output(language) => this.runtime.set_output_language(language),
+                };
+                match result {
+                    Ok(()) => this.model.error = None,
+                    Err(error) => this.model.error = Some(error.to_string()),
+                }
+                this.sync_from_runtime();
+                cx.notify();
+            }))
+            .when(selected, |pill| {
+                pill.child(icon(Icon::Check, 12.0, tokens::ACCENT_BLUE))
+            })
+            .child(label)
     }
 
     /// Connection details the user copies into the Chrome extension.
@@ -1106,20 +1212,34 @@ impl SetupWindow {
         let mut area = div().flex().flex_col().items_center().gap_1();
 
         if self.is_active() {
-            let paused = self.model.engine == EngineStatus::Paused;
-            let status_line = if paused {
-                "Paused · Audio capture suspended".to_owned()
-            } else {
-                let stt = match self.model.stt {
-                    SttState::Speech => "speech detected",
-                    SttState::Transcribing => "transcribing",
-                    SttState::Failed => "STT failed",
-                    _ => "listening",
-                };
-                if self.model.browser.is_connected() {
-                    format!("Active · {stt} · Streaming to Browser Extension")
-                } else {
-                    format!("Active · {stt} · Waiting for Browser Extension")
+            let state = self.session_state();
+            let paused = state == SessionState::Paused;
+            // One status line derived from the same state as the header, so
+            // the two can never disagree (e.g. "active" after STT died).
+            let status_line = match state {
+                SessionState::Paused => "Paused · Audio capture suspended".to_owned(),
+                SessionState::SttUnavailable => {
+                    "Speech recognition stopped · check the error and restart".to_owned()
+                }
+                SessionState::Starting => "Starting · loading models".to_owned(),
+                other => {
+                    let detail = match other {
+                        SessionState::Processing => "transcribing",
+                        SessionState::Translating => "translating",
+                        _ if self.model.vad_active => "speech detected",
+                        _ => "listening",
+                    };
+                    if self.model.browser.is_connected() {
+                        format!(
+                            "{} · {detail} · Streaming to Browser Extension",
+                            other.label()
+                        )
+                    } else {
+                        format!(
+                            "{} · {detail} · Waiting for Browser Extension",
+                            other.label()
+                        )
+                    }
                 }
             };
             let status_color = if self.model.browser.is_connected() {
@@ -1443,8 +1563,12 @@ impl SetupWindow {
                     .child(devices)
                     .child(setting("Audio Preferences", "16 kHz · VAD 0.50".to_owned()))
                     .child(setting(
-                        "Recognition Language",
+                        "Input Language",
                         self.model.recognition_language.label().to_owned(),
+                    ))
+                    .child(setting(
+                        "Output Language",
+                        self.model.output_language.label().to_owned(),
                     ))
                     .child(setting(
                         "Browser Connection",
@@ -1855,6 +1979,93 @@ impl SetupWindow {
 enum InstantOrFinal {
     Instant,
     Final,
+}
+
+/// Which language a selector pill changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LanguageChoice {
+    Input(RecognitionLanguage),
+    Output(TranslationLanguage),
+}
+
+/// Coherent session state shown by the header and the action area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionState {
+    Idle,
+    Starting,
+    Listening,
+    Processing,
+    Translating,
+    Paused,
+    Stopping,
+    /// The engine runs but the speech worker is gone (helper crashed).
+    SttUnavailable,
+    Error,
+}
+
+impl SessionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            SessionState::Idle => "Idle",
+            SessionState::Starting => "Starting",
+            SessionState::Listening => "Listening",
+            SessionState::Processing => "Processing",
+            SessionState::Translating => "Translating",
+            SessionState::Paused => "Paused",
+            SessionState::Stopping => "Stopping",
+            SessionState::SttUnavailable => "STT Unavailable",
+            SessionState::Error => "Error",
+        }
+    }
+
+    /// (dot, tint, on-tint, border) for status pills.
+    fn palette(self) -> (u32, u32, u32, u32) {
+        match self {
+            SessionState::Idle => (
+                tokens::TEXT_MUTED,
+                tokens::BG,
+                tokens::TEXT_MUTED,
+                tokens::BORDER,
+            ),
+            SessionState::Starting | SessionState::Stopping => (
+                tokens::ACCENT_BLUE,
+                tokens::ACCENT_BLUE_TINT,
+                tokens::ON_ACCENT_BLUE_TINT,
+                tokens::ACCENT_BLUE,
+            ),
+            SessionState::Listening | SessionState::Processing | SessionState::Translating => (
+                tokens::ACTIVE_EMERALD,
+                tokens::ACTIVE_EMERALD_TINT,
+                tokens::ON_ACTIVE_EMERALD_TINT,
+                tokens::ACTIVE_EMERALD,
+            ),
+            SessionState::Paused | SessionState::SttUnavailable => (
+                tokens::WARNING_AMBER,
+                tokens::WARNING_AMBER_TINT,
+                tokens::ON_WARNING_AMBER_TINT,
+                tokens::WARNING_AMBER,
+            ),
+            SessionState::Error => (
+                tokens::ERROR_RED,
+                tokens::ERROR_RED_TINT,
+                tokens::ON_ERROR_RED_TINT,
+                tokens::ERROR_RED,
+            ),
+        }
+    }
+
+    /// Whether the session is still running (pause/stop are meaningful).
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            SessionState::Listening
+                | SessionState::Processing
+                | SessionState::Translating
+                | SessionState::Paused
+                | SessionState::SttUnavailable
+                | SessionState::Starting
+        )
+    }
 }
 
 /// Transcript export formats.

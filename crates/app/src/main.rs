@@ -71,6 +71,7 @@ fn main() {
     let mut model = SetupWindowModel {
         audio_source: loaded.config.audio.source,
         recognition_language: loaded.config.audio.recognition_language,
+        output_language: loaded.config.translation.output_language,
         instant_enabled: loaded.config.translation.instant_enabled,
         final_enabled: loaded.config.translation.final_enabled,
         bridge_address: format!("ws://127.0.0.1:{}", loaded.config.browser.port),
@@ -85,9 +86,10 @@ fn main() {
         model.translation_model_loaded = true;
     }
 
+    // `with_settings` applies the whole config (both languages included), so
+    // no separate language argument is needed here.
     let ui_runtime = UiRuntime::new()
         .with_model_root(mox_core::default_model_dir())
-        .with_recognition_language(loaded.config.audio.recognition_language.hint())
         .with_settings(settings_store, loaded.config)
         .with_history(history.clone());
     let setup = SetupWindow::new(model)

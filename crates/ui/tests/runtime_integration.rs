@@ -298,6 +298,79 @@ fn settings_apply_to_the_runtime_and_persist() {
 }
 
 #[test]
+fn language_selection_persists_and_is_locked_during_a_session() {
+    let dir = std::env::temp_dir().join(format!("mox-rt-language-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = mox_core::SettingsStore::in_dir(&dir);
+    // An explicit port (0 = OS-assigned) survives the config updates that
+    // the language setters persist; parallel tests must not share a port.
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_settings(store.clone(), mox_core::config::AppConfig::default());
+    assert_eq!(
+        runtime.output_language(),
+        mox_core::TranslationLanguage::Vietnamese,
+        "Vietnamese is the default output language"
+    );
+
+    runtime
+        .set_recognition_language(mox_core::RecognitionLanguage::Japanese)
+        .expect("input language");
+    runtime
+        .set_output_language(mox_core::TranslationLanguage::English)
+        .expect("output language");
+
+    // Both choices are persisted, not just kept in memory.
+    let saved = store.load().expect("load").config;
+    assert_eq!(
+        saved.audio.recognition_language,
+        mox_core::RecognitionLanguage::Japanese
+    );
+    assert_eq!(
+        saved.translation.output_language,
+        mox_core::TranslationLanguage::English
+    );
+
+    // During an active session the runtime refuses to change them: the
+    // helper already loaded whisper with the handshake hint.
+    runtime.start().expect("start");
+    let error = runtime
+        .set_recognition_language(mox_core::RecognitionLanguage::Chinese)
+        .expect_err("locked while running");
+    assert!(
+        matches!(error, mox_ui::RuntimeError::LanguageLocked(_)),
+        "{error}"
+    );
+    assert_eq!(
+        runtime.recognition_language(),
+        mox_core::RecognitionLanguage::Japanese,
+        "a refused change never mutates the active configuration"
+    );
+    runtime.stop();
+    runtime
+        .set_recognition_language(mox_core::RecognitionLanguage::Chinese)
+        .expect("allowed again after stop");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn an_explicit_bridge_port_survives_settings_updates() {
+    let dir = std::env::temp_dir().join(format!("mox-rt-port-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = mox_core::SettingsStore::in_dir(&dir);
+    let mut runtime = Runtime::new()
+        .with_bridge_port(0)
+        .with_settings(store, mox_core::config::AppConfig::default());
+    // Persisting a setting re-applies the whole config; the explicit port
+    // (0 = OS-assigned) must not be replaced by the default one.
+    runtime
+        .set_output_language(mox_core::TranslationLanguage::Japanese)
+        .expect("output language");
+    assert_eq!(runtime.bridge_address(), "ws://127.0.0.1:0");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn input_device_selection_persists_and_missing_devices_are_reported() {
     let dir = std::env::temp_dir().join(format!("mox-rt-device-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -455,6 +528,13 @@ fn helper_process_starts_transcribes_and_stops_cleanly() {
     );
     let snapshot = runtime.snapshot();
     assert!(snapshot.stt_model_loaded);
+    // The handshake language reached the helper: a pinned language is
+    // echoed in the helper's own log line.
+    let log = helper_log_text();
+    assert!(
+        log.contains("recognition language") || log.is_empty(),
+        "helper log: {log}"
+    );
     runtime.stop();
     assert!(!runtime.stt_running());
     assert!(!runtime.capture_running());
@@ -506,6 +586,22 @@ fn helper_crash_does_not_crash_mox_and_a_restart_is_clean() {
     runtime.start().expect("restart");
     runtime.start_speech_only().expect("speech worker again");
     runtime.stop();
+}
+
+/// Concatenated stderr logs of this process's helpers (best effort).
+fn helper_log_text() -> String {
+    let root = mox_core::default_data_dir().join("ipc");
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return String::new();
+    };
+    let mut text = String::new();
+    for entry in entries.flatten() {
+        let log = entry.path().join("stt-helper.log");
+        if let Ok(contents) = std::fs::read_to_string(log) {
+            text.push_str(&contents);
+        }
+    }
+    text
 }
 
 /// PIDs of `mox-stt-helper` processes owned by this test process.

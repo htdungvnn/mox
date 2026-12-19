@@ -38,8 +38,8 @@ use mox_core::{
     settings::SettingsStore,
     speech::{SpeechSegment, SpeechSegmentKind},
     translation::TranslationPurpose,
-    AudioFrame, AudioFrameSink, AudioSource, HistoryStore, Language, SampleRate, SttError,
-    SubtitleEvent, SubtitleTiming,
+    AudioFrame, AudioFrameSink, AudioSource, HistoryStore, Language, RecognitionLanguage,
+    SampleRate, SttError, SubtitleEvent, SubtitleTiming, TranslationLanguage,
 };
 use mox_local_bridge::{BridgeConfig, BridgePublisher, BridgeServer, BridgeStatus, PairingSecret};
 use mox_platform_macos::{
@@ -78,6 +78,8 @@ pub enum SttState {
     Speech,
     /// whisper.cpp is decoding (in the helper).
     Transcribing,
+    /// A transcript is being translated into the subtitle text.
+    Translating,
     /// The helper stopped after an error.
     Failed,
 }
@@ -91,8 +93,14 @@ impl SttState {
             SttState::Listening => "Listening",
             SttState::Speech => "Speech Detected",
             SttState::Transcribing => "Transcribing",
+            SttState::Translating => "Translating",
             SttState::Failed => "STT Failed",
         }
+    }
+
+    /// True while speech is being processed (not merely listened to).
+    pub fn is_processing(self) -> bool {
+        matches!(self, SttState::Transcribing | SttState::Translating)
     }
 
     fn from_helper(state: HelperState) -> Self {
@@ -169,6 +177,8 @@ pub enum RuntimeError {
     Translation(String),
     #[error("no session is active")]
     NoSession,
+    #[error("languages cannot change while a session is {0}; stop it first")]
+    LanguageLocked(&'static str),
     #[error("settings could not be saved: {0}")]
     Settings(String),
 }
@@ -269,6 +279,7 @@ impl SttStatus {
             3 => SttState::Listening,
             4 => SttState::Speech,
             5 => SttState::Transcribing,
+            6 => SttState::Translating,
             _ => SttState::Failed,
         }
     }
@@ -405,6 +416,8 @@ struct WorkerContext {
     latencies: Arc<std::sync::Mutex<Latencies>>,
     history: Option<HistoryStore>,
     origin: Instant,
+    /// Output language for translation, fixed for the worker's lifetime.
+    target_language: TranslationLanguage,
     /// Timeline per open segment, keyed by segment id.
     stage_timings: std::collections::HashMap<SegmentId, StageTiming>,
     /// Segment ids already counted, so `speech_segments` counts utterances
@@ -475,8 +488,10 @@ impl WorkerContext {
             segment.start,
             segment.end,
             language,
+            self.target_language,
             segment.text,
         );
+        self.status.set(SttState::Translating);
         let mut published = Vec::new();
         let mut publisher = |event: SubtitleEvent| {
             published.push(event);
@@ -647,7 +662,7 @@ impl WorkerContext {
                 self.status.set_speech(active);
                 if active {
                     self.status.set(SttState::Speech);
-                } else if self.status.get() == SttState::Speech {
+                } else if matches!(self.status.get(), SttState::Speech | SttState::Transcribing) {
                     self.status.set(SttState::Listening);
                 }
                 true
@@ -719,6 +734,9 @@ pub struct Runtime {
     last_error: Option<String>,
     bridge_address: String,
     bridge_port: u16,
+    /// `with_bridge_port` was called explicitly; later config updates must
+    /// not clobber it (tests use port 0 for an OS-assigned port).
+    bridge_port_explicit: bool,
     model_root: Option<PathBuf>,
     /// Explicit whisper model path; `None` resolves from the model root.
     stt_model_path: Option<PathBuf>,
@@ -778,6 +796,7 @@ impl Runtime {
             last_error: None,
             bridge_address: format!("ws://127.0.0.1:{}", mox_local_bridge::DEFAULT_PORT),
             bridge_port: mox_local_bridge::DEFAULT_PORT,
+            bridge_port_explicit: false,
             model_root: None,
             stt_model_path: None,
             helper_paths: HelperPaths::discover(),
@@ -819,7 +838,7 @@ impl Runtime {
         self.config = config.clone();
         self.capture_source = config.audio.source;
         self.recognition_language = config.audio.recognition_language.hint();
-        if config.browser.port != 0 {
+        if config.browser.port != 0 && !self.bridge_port_explicit {
             self.bridge_port = config.browser.port;
             self.bridge_address = format!("ws://127.0.0.1:{}", config.browser.port);
         }
@@ -853,6 +872,7 @@ impl Runtime {
     /// OS pick a free port.
     pub fn with_bridge_port(mut self, port: u16) -> Self {
         self.bridge_port = port;
+        self.bridge_port_explicit = true;
         self.bridge_address = format!("ws://127.0.0.1:{port}");
         self
     }
@@ -886,6 +906,61 @@ impl Runtime {
     pub fn with_recognition_language(mut self, language: Option<Language>) -> Self {
         self.recognition_language = language;
         self
+    }
+
+    /// Input (speech recognition) language selected by the user.
+    pub fn recognition_language(&self) -> RecognitionLanguage {
+        self.config.audio.recognition_language
+    }
+
+    /// Output (subtitle translation) language selected by the user.
+    pub fn output_language(&self) -> TranslationLanguage {
+        self.config.translation.output_language
+    }
+
+    /// True while a session owns the inference configuration.
+    fn session_locks_languages(&self) -> Option<&'static str> {
+        match self.engine_status() {
+            EngineStatus::Starting => Some("starting"),
+            EngineStatus::Running => Some("running"),
+            EngineStatus::Paused => Some("paused"),
+            EngineStatus::Stopping => Some("stopping"),
+            _ => None,
+        }
+    }
+
+    /// Change the input language and persist it.
+    ///
+    /// Refused during an active session: whisper is loaded in the helper with
+    /// the hint from the handshake, so changing it mid-session would silently
+    /// not apply. The UI turns this error into a "restart required" message.
+    pub fn set_recognition_language(
+        &mut self,
+        language: RecognitionLanguage,
+    ) -> Result<(), RuntimeError> {
+        if let Some(state) = self.session_locks_languages() {
+            return Err(RuntimeError::LanguageLocked(state));
+        }
+        self.update_config(|config| config.audio.recognition_language = language)?;
+        self.recognition_language = language.hint();
+        Ok(())
+    }
+
+    /// Change the output language and persist it.
+    ///
+    /// Refused during an active session for the same reason as
+    /// [`Self::set_recognition_language`]: translation prompts are built per
+    /// request, but a mid-session switch would mix two languages in one
+    /// session's subtitle history and context.
+    pub fn set_output_language(
+        &mut self,
+        language: TranslationLanguage,
+    ) -> Result<(), RuntimeError> {
+        if let Some(state) = self.session_locks_languages() {
+            return Err(RuntimeError::LanguageLocked(state));
+        }
+        self.update_config(|config| config.translation.output_language = language)?;
+        Ok(())
     }
 
     /// Choose the model files to load (active selections from the Model
@@ -1217,7 +1292,11 @@ impl Runtime {
         self.stt_status.set(SttState::Starting);
         // Whisper inference lives in the helper process: this binary never
         // links whisper.cpp, so its ggml can never collide with llama.cpp's.
-        let helper = match SttHelperProcess::start(&self.helper_paths, &model_path) {
+        let helper = match SttHelperProcess::start(
+            &self.helper_paths,
+            &model_path,
+            self.recognition_language.clone(),
+        ) {
             Ok(helper) => helper,
             Err(error) => {
                 self.stt_status.set(SttState::Failed);
@@ -1266,6 +1345,7 @@ impl Runtime {
             latencies: Arc::clone(&self.latencies),
             history: self.history.clone(),
             origin: self.origin,
+            target_language: self.config.translation.output_language,
             stage_timings: std::collections::HashMap::new(),
             seen_segments: std::collections::HashSet::new(),
             exit_reason: Arc::clone(&worker_exit_reason),

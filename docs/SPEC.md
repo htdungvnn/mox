@@ -498,7 +498,16 @@ Initial recognition languages:
 - Japanese.
 - Chinese.
 
-Support automatic language detection where available.
+Support automatic language detection where available (the default: Auto
+Detect). The hint is sent to the STT helper in the IPC handshake; Auto Detect
+leaves it empty and enables whisper.cpp's own detection.
+
+Translation output languages:
+
+- Vietnamese (default).
+- English.
+- Japanese.
+- Chinese.
 
 ## 7.3 Partial Transcription
 
@@ -586,9 +595,12 @@ Avoid:
 
 ## 8.3 Translation Prompt
 
+The target language is a user setting (Output Language), defaulting to
+Vietnamese; the prompt template substitutes it:
+
 ```text
 Translate the supplied speech transcript into natural
-conversational Vietnamese.
+conversational {language}.
 
 Preserve meaning, tone, slang, profanity,
 terminology, and relevant context.
@@ -596,8 +608,12 @@ terminology, and relevant context.
 Do not intentionally censor, omit, judge,
 or invent information.
 
-Return only the Vietnamese subtitle text.
+Return only the {language} subtitle text.
 ```
+
+When the recognized input language equals the target ("same-language"),
+the engine passes the transcript through unchanged instead of asking the
+model to translate a language into itself.
 
 ## 8.4 Context Management
 
@@ -1045,13 +1061,22 @@ Clicking a model row opens Model Manager.
 
 ## 13.5 Translation Configuration
 
-Include:
+Include, in this order:
 
-- Source Language: Auto / EN / JP / ZH.
-- Target Language: Vietnamese.
-- Instant enabled.
-- Final enabled.
-- Offline/BYOK status.
+- Audio Source.
+- Input Language: Auto Detect / English / Japanese / Chinese.
+- Output Language: Vietnamese (default) / English / Japanese / Chinese.
+- Whisper Model.
+- Qwen Model.
+- Start / Pause / Stop.
+
+Language selections persist across restarts. During an active session the
+selectors are locked (the UI says so) because whisper is already loaded with
+the handshake hint: restart to apply a change, never a silent mid-session
+switch.
+
+Instant enabled / Final enabled toggles and Offline/BYOK status remain in the
+same card.
 
 ## 13.6 Primary Controls
 
@@ -1676,7 +1701,7 @@ Acceptance:
 - Final results remain stable.
 - Stale events are rejected.
 
-Status: implemented. llama.cpp (`llama-cpp-2`, Metal-enabled on Apple) with Qwen GGUF loading/unloading, a language-aware EN/JA/ZH -> VI prompt, greedy deterministic decoding, cooperative cancellation, output validation that never publishes the source or a non-Vietnamese reply, the single-model `SubtitleService` (bounded queue, Final priority, Instant deduplication, staleness rejection, two-segment Final context), and runtime wiring from Whisper through translation to the bridge are in place. Real-inference verification requires a Qwen GGUF; see `crates/translator/tests/qwen_inference.rs` (`MOX_QWEN_MODEL`).
+Status: implemented. llama.cpp (`llama-cpp-2`, Metal-enabled on Apple) with Qwen GGUF loading/unloading, a language-aware EN/JA/ZH -> {VI, EN, JA, ZH} prompt driven by the selected Output Language, greedy deterministic decoding, cooperative cancellation, per-language output validation that never publishes the source or a wrong-language reply, explicit same-language pass-through, the single-model `SubtitleService` (bounded queue, Final priority, Instant deduplication, staleness rejection, two-segment Final context), and runtime wiring from Whisper through translation to the bridge are in place. Real-inference verification for each target language requires a Qwen GGUF; see `crates/translator/tests/qwen_inference.rs` (`MOX_QWEN_MODEL`).
 
 ## Phase 5: Local Bridge
 

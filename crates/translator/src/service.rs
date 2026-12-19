@@ -155,6 +155,7 @@ impl<E: TranslatorEngine> SubtitleService<E> {
     /// to every request so the prompt and the output validation agree. The
     /// request revision is returned; it identifies this submission for
     /// staleness checks.
+    #[allow(clippy::too_many_arguments)] // Mirrors the fields of one request.
     pub fn submit(
         &mut self,
         segment_id: SegmentId,
@@ -402,6 +403,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(500),
             Some(Language::English),
+            TranslationLanguage::default(),
             "hello",
         );
         service.submit(
@@ -410,6 +412,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(900),
             Some(Language::English),
+            TranslationLanguage::default(),
             "world",
         );
         let mut sink = no_sink();
@@ -429,6 +432,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(300),
             None,
+            TranslationLanguage::default(),
             "hel",
         );
         // A newer partial for the same segment replaces the queued one, so the
@@ -439,6 +443,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(600),
             None,
+            TranslationLanguage::default(),
             "hello",
         );
         let mut sink = no_sink();
@@ -459,6 +464,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(300),
             None,
+            TranslationLanguage::default(),
             "hello",
         );
         service.submit(
@@ -467,6 +473,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(900),
             None,
+            TranslationLanguage::default(),
             "hello world",
         );
         let mut sink = no_sink();
@@ -490,6 +497,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(300),
             None,
+            TranslationLanguage::default(),
             "hello",
         );
         let final_ = service.submit(
@@ -498,6 +506,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(900),
             None,
+            TranslationLanguage::default(),
             "hello world",
         );
         assert!(final_ > instant);
@@ -524,6 +533,7 @@ mod tests {
                 Duration::ZERO,
                 Duration::from_millis(500),
                 Some(Language::Japanese),
+                TranslationLanguage::default(),
                 text,
             );
             service.process_next(&mut sink);
@@ -549,6 +559,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(900),
             None,
+            TranslationLanguage::default(),
             "done",
         );
         service.process_next(&mut sink);
@@ -559,6 +570,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(900),
             None,
+            TranslationLanguage::default(),
             "late",
         );
         assert_eq!(service.pending(), 0);
@@ -582,6 +594,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(100),
             None,
+            TranslationLanguage::default(),
             "bad",
         );
         service.submit(
@@ -590,6 +603,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(100),
             None,
+            TranslationLanguage::default(),
             "good",
         );
         assert!(matches!(
@@ -617,6 +631,7 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(100),
             None,
+            TranslationLanguage::default(),
             "one",
         );
         service.process_next(&mut sink);
@@ -626,12 +641,32 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(100),
             None,
+            TranslationLanguage::default(),
             "two",
         );
         service.reset();
         assert_eq!(service.pending(), 0);
         assert!(service.context().is_empty());
         assert!(service.engine().loaded_model().is_some());
+    }
+
+    #[test]
+    fn the_selected_target_language_reaches_the_engine() {
+        let mut service = service();
+        let mut sink = no_sink();
+        service.submit(
+            SegmentId::new(1),
+            TranslationPurpose::Final,
+            Duration::ZERO,
+            Duration::from_millis(500),
+            Some(Language::Japanese),
+            TranslationLanguage::English,
+            "こんにちは",
+        );
+        service.process_next(&mut sink);
+        let call = service.engine().calls.last().expect("call");
+        assert_eq!(call.target_language, TranslationLanguage::English);
+        assert!(!call.is_same_language());
     }
 
     #[test]

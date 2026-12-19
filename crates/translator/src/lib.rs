@@ -396,4 +396,41 @@ mod tests {
         assert!(prompt.contains("Câu trước."));
         assert!(prompt.contains("これはペンです"));
     }
+
+    #[test]
+    fn prompt_follows_the_target_language() {
+        for target in TranslationLanguage::ALL {
+            let request = TranslationRequest::final_(SegmentId::FIRST, "hello")
+                .with_language(Some(mox_core::language::Language::English))
+                .with_context(vec![("hi".into(), "chào".into())])
+                .with_target(target);
+            let prompt = build_prompt(&request);
+            assert!(
+                prompt.contains(&format!("into natural conversational {}", target.label())),
+                "{target:?}: {prompt}"
+            );
+            assert!(
+                prompt.contains(&format!("{}: ", target.label())),
+                "{target:?}: context label follows target: {prompt}"
+            );
+            assert!(
+                !prompt.contains("{language}"),
+                "no placeholder left: {prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_language_prompt_says_it_is_already_in_the_target_language() {
+        let request = TranslationRequest::final_(SegmentId::FIRST, "こんにちは")
+            .with_language(Some(mox_core::language::Language::Japanese))
+            .with_target(TranslationLanguage::Japanese);
+        let prompt = build_prompt(&request);
+        assert!(
+            prompt.contains("already in the target language"),
+            "{prompt}"
+        );
+        let request = request.with_target(TranslationLanguage::English);
+        assert!(!build_prompt(&request).contains("already in the target language"));
+    }
 }

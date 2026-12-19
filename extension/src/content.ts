@@ -85,7 +85,8 @@ function mountOverlay(): OverlayElements {
   // --- Final Right ---
   const finalPanel = document.createElement("aside");
   finalPanel.className = "mox-region mox-surface mox-final";
-  finalPanel.setAttribute("aria-label", "Final Vietnamese translations");
+  // The target language is a user setting; the panel label stays neutral.
+  finalPanel.setAttribute("aria-label", "Final translations");
   const finalHeader = document.createElement("div");
   finalHeader.className = "mox-final-header";
   const finalTitle = document.createElement("span");

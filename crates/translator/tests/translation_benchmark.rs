@@ -244,6 +244,7 @@ fn benchmark_translation_models() {
                 Duration::ZERO,
                 Duration::from_millis(1_000),
                 Some(sample.language.clone()),
+                mox_core::TranslationLanguage::Vietnamese,
                 sample.source,
             );
             let events = service.drain(&mut |event| {
