@@ -943,6 +943,10 @@ impl SetupWindow {
                 }) {
                     this.model.error = Some(error.to_string());
                 }
+                // Mirror what the runtime actually holds, so the tag never
+                // shows a value the pipeline is not using.
+                this.model.instant_enabled = this.runtime.config().translation.instant_enabled;
+                this.model.final_enabled = this.runtime.config().translation.final_enabled;
                 cx.notify();
             }))
             .child(
@@ -1450,14 +1454,23 @@ impl SetupWindow {
                     .child(
                         footer_action("footer-export-srt", "Export SRT").on_click(cx.listener(
                             |this, _, _, cx| {
-                                if let Some(latest) = this
+                                let outcome = match this
                                     .history
                                     .sessions()
                                     .ok()
                                     .and_then(|s| s.into_iter().next())
                                 {
-                                    this.export_session(&latest.session_id, ExportFormat::Srt);
-                                }
+                                    Some(latest) => {
+                                        this.export_session(&latest.session_id, ExportFormat::Srt)
+                                    }
+                                    None => "Export failed: no transcript history yet".to_owned(),
+                                };
+                                this.runtime.logs().log(
+                                    crate::diagnostics::Severity::Info,
+                                    crate::diagnostics::Component::System,
+                                    None,
+                                    outcome,
+                                );
                                 cx.notify();
                             },
                         )),
@@ -1465,14 +1478,23 @@ impl SetupWindow {
                     .child(
                         footer_action("footer-export-txt", "Export TXT").on_click(cx.listener(
                             |this, _, _, cx| {
-                                if let Some(latest) = this
+                                let outcome = match this
                                     .history
                                     .sessions()
                                     .ok()
                                     .and_then(|s| s.into_iter().next())
                                 {
-                                    this.export_session(&latest.session_id, ExportFormat::Txt);
-                                }
+                                    Some(latest) => {
+                                        this.export_session(&latest.session_id, ExportFormat::Txt)
+                                    }
+                                    None => "Export failed: no transcript history yet".to_owned(),
+                                };
+                                this.runtime.logs().log(
+                                    crate::diagnostics::Severity::Info,
+                                    crate::diagnostics::Component::System,
+                                    None,
+                                    outcome,
+                                );
                                 cx.notify();
                             },
                         )),
@@ -2177,13 +2199,25 @@ impl SetupWindow {
                             ))
                             .child(footer_action(format!("srt-{srt_id}"), "SRT").on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    this.export_session(&srt_id, ExportFormat::Srt);
+                                    let outcome = this.export_session(&srt_id, ExportFormat::Srt);
+                                    this.runtime.logs().log(
+                                        crate::diagnostics::Severity::Info,
+                                        crate::diagnostics::Component::System,
+                                        None,
+                                        outcome,
+                                    );
                                     cx.notify();
                                 }),
                             ))
                             .child(footer_action(format!("txt-{txt_id}"), "TXT").on_click(
                                 cx.listener(move |this, _, _, cx| {
-                                    this.export_session(&txt_id, ExportFormat::Txt);
+                                    let outcome = this.export_session(&txt_id, ExportFormat::Txt);
+                                    this.runtime.logs().log(
+                                        crate::diagnostics::Severity::Info,
+                                        crate::diagnostics::Component::System,
+                                        None,
+                                        outcome,
+                                    );
                                     cx.notify();
                                 }),
                             ))
@@ -2208,23 +2242,35 @@ impl SetupWindow {
     }
 
     /// Export one session next to the history directory.
-    fn export_session(&self, session: &mox_core::SessionId, format: ExportFormat) {
-        let Ok(history) = self.history.load_session(session) else {
-            return;
+    ///
+    /// Returns a one-line outcome so the caller can report success or the
+    /// exact failure instead of the button appearing to do nothing.
+    fn export_session(&self, session: &mox_core::SessionId, format: ExportFormat) -> String {
+        let history = match self.history.load_session(session) {
+            Ok(history) => history,
+            Err(error) => return format!("Export failed: {error}"),
         };
         let (text, extension) = match format {
             ExportFormat::Srt => (history.export_srt(), "srt"),
             ExportFormat::Txt => (history.export_txt(), "txt"),
         };
+        if text.trim().is_empty() {
+            return "Export failed: session has no entries".to_owned();
+        }
         let path = self
             .history
             .dir()
             .join("exports")
             .join(format!("{session}.{extension}"));
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                return format!("Export failed: {error}");
+            }
         }
-        let _ = std::fs::write(path, text);
+        match std::fs::write(&path, text) {
+            Ok(()) => format!("Exported {extension} to {}", path.display()),
+            Err(error) => format!("Export failed: {error}"),
+        }
     }
 
     /// First-run onboarding: permissions, models, extension, pairing, ready.

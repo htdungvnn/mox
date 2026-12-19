@@ -421,6 +421,10 @@ struct WorkerContext {
     origin: Instant,
     /// Output language for translation, fixed for the worker's lifetime.
     target_language: TranslationLanguage,
+    /// Whether Instant (partial) subtitles are produced at all.
+    instant_enabled: bool,
+    /// Whether Final subtitles are produced at all.
+    final_enabled: bool,
     /// Timeline per open segment, keyed by segment id.
     stage_timings: std::collections::HashMap<SegmentId, StageTiming>,
     /// Segment ids already counted, so `speech_segments` counts utterances
@@ -470,6 +474,17 @@ impl WorkerContext {
         }
         let language = segment.language.clone();
         let kind = segment.kind;
+        // The Instant / Final switches disable one layer without muting the
+        // other: a disabled Instant still lets the Final through, and a
+        // disabled Final still shows instant text while speech is in flight.
+        let enabled = match kind {
+            SpeechSegmentKind::Partial => self.instant_enabled,
+            SpeechSegmentKind::Final => self.final_enabled,
+        };
+        if !enabled {
+            self.status.set(SttState::Listening);
+            return;
+        }
         let purpose = match kind {
             SpeechSegmentKind::Partial => TranslationPurpose::Instant,
             SpeechSegmentKind::Final => TranslationPurpose::Final,
@@ -1576,6 +1591,8 @@ impl Runtime {
             history: self.history.clone(),
             origin: self.origin,
             target_language: self.config.translation.output_language,
+            instant_enabled: self.config.translation.instant_enabled,
+            final_enabled: self.config.translation.final_enabled,
             stage_timings: std::collections::HashMap::new(),
             seen_segments: std::collections::HashSet::new(),
             exit_reason: Arc::clone(&worker_exit_reason),

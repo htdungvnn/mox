@@ -118,6 +118,22 @@ test("overlay is off by default and never auto-enables", () => {
   assert.equal(sanitizePreferences({ enabled: "yes" }).enabled, false);
 });
 
+test("disabling the master switch keeps per-region state intact for re-enable", () => {
+  // The content script hides every region while `enabled` is false; turning it
+  // back on must restore exactly what the user had configured, including a
+  // deliberately collapsed Final panel.
+  const prefs = sanitizePreferences({
+    enabled: false,
+    instant_visible: true,
+    final_visible: true,
+    final_collapsed: true,
+  });
+  assert.equal(prefs.enabled, false);
+  assert.equal(prefs.final_collapsed, true);
+  const reenabled = sanitizePreferences({ ...prefs, enabled: true });
+  assert.equal(reenabled.final_collapsed, true);
+});
+
 test("appearance values are clamped to the supported ranges", () => {
   const prefs = sanitizePreferences({
     enabled: true,
