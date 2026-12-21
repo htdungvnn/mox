@@ -45,7 +45,7 @@ tungstenite = "0.30"
 # Model downloads and integrity
 ureq = "3"
 sha2 = "0.11"
-sha1 = "0.10"
+sha1 = "0.11"
 base64 = "0.22"
 
 # Local LLM inference for translation (only used by translator)
