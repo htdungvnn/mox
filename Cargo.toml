@@ -54,7 +54,7 @@ llama-cpp-2 = { version = "0.1", features = ["metal"] }
 # Speech recognition and voice activity detection (only used by stt)
 whisper-rs = "0.16"
 silero = { version = "0.7", default-features = false, features = ["bundled"] }
-ort = "=2.0.0-rc.12"
+ort = "=2.0.0-rc.15"
 
 # macOS native capture (only used by platform-macos)
 screencapturekit = "12"
